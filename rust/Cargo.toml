@@ -24,8 +24,6 @@ librespot-connect = { version = "0.8", default-features = false }
 librespot-metadata = { version = "0.8", default-features = false }
 librespot-protocol = { version = "0.8", default-features = false }
 protobuf = "3"
-# Ensure librespot's transitive sysinfo compiles cleanly on aarch64-apple-ios (no macOS-only proc_pidinfo)
-sysinfo = { version = "0.36", default-features = false, features = ["apple-app-store"] }
 
 aes = "0.8"
 base64 = "0.22"
@@ -43,6 +41,7 @@ codegen-units = 1
 opt-level = 3
 
 [patch.crates-io]
+sysinfo = { path = "vendor/sysinfo" }
 hyper-proxy2 = { git = "https://github.com/crmne/hyper-proxy2", rev = "efca4811371ddae81c06be168de54194938d70b1" }
 librespot-audio = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
 librespot-connect = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
