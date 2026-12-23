@@ -104,6 +104,38 @@ impl AudioRingBuffer {
         }
         available
     }
+
+    /// Consumer side (iOS CoreAudio non-interleaved render thread):
+    /// pulls `frame_count` stereo frames directly into separate Left & Right float buffers.
+    /// Never blocks or allocates.
+    pub fn pull_planar_nonblocking(&self, left: &mut [f32], right: &mut [f32]) -> usize {
+        let frames = left.len().min(right.len());
+        if self.paused.load(Ordering::Acquire) {
+            left[..frames].fill(0.0);
+            right[..frames].fill(0.0);
+            return 0;
+        }
+        let Ok(mut guard) = self.buf.try_lock() else {
+            left[..frames].fill(0.0);
+            right[..frames].fill(0.0);
+            return 0;
+        };
+        let avail_frames = (guard.len() / 2).min(frames);
+        for i in 0..avail_frames {
+            left[i] = guard.pop_front().unwrap_or(0.0);
+            right[i] = guard.pop_front().unwrap_or(0.0);
+        }
+        if avail_frames < frames {
+            left[avail_frames..frames].fill(0.0);
+            right[avail_frames..frames].fill(0.0);
+        }
+        let should_notify = guard.len() < RING_CAPACITY_SAMPLES / 2;
+        drop(guard);
+        if should_notify {
+            self.space_available.notify_one();
+        }
+        avail_frames
+    }
 }
 
 /// Custom librespot `Sink` that runs Equalizer APO DSP + limiter + software volume,

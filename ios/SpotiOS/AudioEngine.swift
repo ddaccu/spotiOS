@@ -3,12 +3,12 @@ import Foundation
 import MediaPlayer
 import UIKit
 
-/// Owns iOS `AVAudioSession`, `AVAudioEngine` pulling stereo PCM from Rust,
+/// Owns iOS `AVAudioSession`, `AVAudioEngine` pulling non-interleaved (planar) stereo PCM from Rust,
 /// and Lock Screen / AirPods media controls (`MPNowPlayingInfoCenter`).
 final class AudioEngineManager {
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
-    private var started = false
+    private var graphConfigured = false
 
     private var lastArtworkURL: String?
     private var cachedArtwork: MPMediaItemArtwork?
@@ -21,8 +21,6 @@ final class AudioEngineManager {
     var onRemoteSeek: ((UInt32) -> Void)?
 
     init() {
-        configureAudioSession()
-        configureEngine()
         configureRemoteCommands()
         observeAudioNotifications()
     }
@@ -38,40 +36,55 @@ final class AudioEngineManager {
         }
     }
 
-    private func configureEngine() {
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 44_100,
-            channels: 2,
-            interleaved: true
-        ) else {
+    private func configureEngineIfNeeded() {
+        if graphConfigured {
+            return
+        }
+        configureAudioSession()
+
+        // Standard CoreAudio non-interleaved (planar) Float32 stereo format.
+        // AVAudioMixerNode on iOS strictly requires non-interleaved Float32!
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2) else {
             return
         }
 
+        let eng = AVAudioEngine()
+        let mixer = eng.mainMixerNode
+
         let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            guard let first = abl.first, let mData = first.mData else {
-                return noErr
+            let frames = Int(frameCount)
+            if abl.count >= 2,
+               let leftRaw = abl[0].mData,
+               let rightRaw = abl[1].mData {
+                let leftPtr = leftRaw.assumingMemoryBound(to: Float.self)
+                let rightPtr = rightRaw.assumingMemoryBound(to: Float.self)
+                _ = spotios_audio_pull_planar(leftPtr, rightPtr, frames)
+            } else if let firstRaw = abl.first?.mData {
+                let ptr = firstRaw.assumingMemoryBound(to: Float.self)
+                ptr.initialize(repeating: 0.0, count: frames)
             }
-            let ptr = mData.assumingMemoryBound(to: Float.self)
-            _ = spotios_audio_pull(ptr, Int(frameCount))
             return noErr
         }
 
-        sourceNode = node
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        engine.prepare()
+        eng.attach(node)
+        eng.connect(node, to: mixer, format: format)
+        eng.prepare()
+
+        self.engine = eng
+        self.sourceNode = node
+        self.graphConfigured = true
     }
 
     func ensureRunning() {
-        if started && engine.isRunning {
+        configureEngineIfNeeded()
+        guard let eng = engine else { return }
+        if eng.isRunning {
             return
         }
         configureAudioSession()
         do {
-            try engine.start()
-            started = true
+            try eng.start()
         } catch {
             print("[SpotiOS] AVAudioEngine start failed: \(error)")
         }
@@ -201,7 +214,6 @@ final class AudioEngineManager {
             else { return }
 
             if reason == .oldDeviceUnavailable {
-                // Headphones disconnected -> pause cleanly
                 self.onRemotePause?()
             }
         }

@@ -326,7 +326,7 @@ pub unsafe extern "C" fn spotios_command(json_cstr: *const c_char) -> *mut c_cha
     }
 }
 
-/// Real-time audio pull invoked by iOS `AVAudioSourceNode` render block.
+/// Real-time audio pull invoked by iOS `AVAudioSourceNode` render block (interleaved).
 /// Writes `frame_count * 2` interleaved stereo `f32` samples at 44,100 Hz.
 #[no_mangle]
 pub unsafe extern "C" fn spotios_audio_pull(out_ptr: *mut c_float, frame_count: usize) -> usize {
@@ -339,6 +339,26 @@ pub unsafe extern "C" fn spotios_audio_pull(out_ptr: *mut c_float, frame_count: 
         return 0;
     };
     eng.ring().pull_nonblocking(slice) / 2
+}
+
+/// Real-time audio pull for iOS `AVAudioSourceNode` standard non-interleaved (planar) Float32 buffers.
+#[no_mangle]
+pub unsafe extern "C" fn spotios_audio_pull_planar(
+    left_ptr: *mut c_float,
+    right_ptr: *mut c_float,
+    frame_count: usize,
+) -> usize {
+    if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
+        return 0;
+    }
+    let left = std::slice::from_raw_parts_mut(left_ptr, frame_count);
+    let right = std::slice::from_raw_parts_mut(right_ptr, frame_count);
+    let Some(eng) = ENGINE.get() else {
+        left.fill(0.0);
+        right.fill(0.0);
+        return 0;
+    };
+    eng.ring().pull_planar_nonblocking(left, right)
 }
 
 /// Evaluates the current EQ frequency-response curve at `count` frequencies (Hz) into `out_db`.
