@@ -463,6 +463,9 @@ final class SpotiCore: ObservableObject {
     // MARK: - Auth & Pairing
 
     func startLocalPairing() {
+        // Keep silent CoreAudio playback active so iOS does not suspend the local pairing
+        // TCP listener & Bonjour advertisement when switching to the official Spotify app.
+        audio.ensureRunning()
         Task {
             struct PortReply: Decodable { let port: UInt16 }
             let res = await sendCommand(["cmd": "start_pairing"], decodeAs: PortReply.self)

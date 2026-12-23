@@ -318,15 +318,18 @@ pub fn decrypt_zeroconf_credentials(
 }
 
 fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
-    let first = *bytes.get(*cursor).ok_or_else(|| anyhow!("unexpected EOF"))? as u32;
-    *cursor += 1;
-    if first < 0x80 {
-        Ok(first)
-    } else {
-        let second = *bytes.get(*cursor).ok_or_else(|| anyhow!("unexpected EOF"))? as u32;
+    let mut result: u32 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..5 {
+        let b = *bytes.get(*cursor).ok_or_else(|| anyhow!("unexpected EOF"))?;
         *cursor += 1;
-        Ok((first & 0x7f) | (second << 7))
+        result |= ((b & 0x7f) as u32) << shift;
+        if b < 0x80 {
+            return Ok(result);
+        }
+        shift += 7;
     }
+    bail!("varint too long")
 }
 
 fn read_bytes_field(bytes: &[u8], cursor: &mut usize) -> Result<Vec<u8>> {
@@ -343,11 +346,17 @@ fn parse_inner_blob(blob: &[u8], fallback_username: &str) -> Result<Credentials>
     let mut auth_type_i32: i32 = 1; // AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS
     let mut auth_data: Vec<u8> = Vec::new();
 
-    // Parse tagged fields: 0x49 = username bytes, 0x50 = auth_type varint, 0x51 = auth_data bytes
+    // Parse Spotify inner blob fields:
+    // Optional leading unknown field (e.g. tag 0x01 + varint len + bytes),
+    // 0x49 = username bytes, 0x50 = auth_type varint, 0x51 = auth_data bytes
     while cursor < blob.len() {
         let tag = blob[cursor];
         cursor += 1;
         match tag {
+            0x01 => {
+                // Leading field present in some official Spotify clients
+                let _ = read_bytes_field(blob, &mut cursor)?;
+            }
             0x49 => {
                 let raw = read_bytes_field(blob, &mut cursor)?;
                 if let Ok(s) = String::from_utf8(raw) {
@@ -364,7 +373,6 @@ fn parse_inner_blob(blob: &[u8], fallback_username: &str) -> Result<Credentials>
                 break;
             }
             _ => {
-                // Skip unknown leading/trailing bytes if any
                 if !auth_data.is_empty() {
                     break;
                 }

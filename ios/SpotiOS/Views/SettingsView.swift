@@ -51,7 +51,7 @@ struct SettingsView: View {
                 .listRowBackground(SpotiTheme.surface)
 
                 // Audio Quality & Playback
-                Section("Звук и воспроизведение") {
+                Section {
                     Picker("Качество потока", selection: $draftSettings.bitrateKbps) {
                         Text("Обычное (96 kbps)").tag(UInt16(96))
                         Text("Высокое (160 kbps)").tag(UInt16(160))
@@ -74,6 +74,10 @@ struct SettingsView: View {
                             .multilineTextAlignment(.trailing)
                             .foregroundColor(SpotiTheme.textSecondary)
                     }
+                } header: {
+                    Text("Звук и воспроизведение")
+                } footer: {
+                    Text("Максимум 320 kbps Ogg Vorbis — ограничение опенсорсного движка librespot (FLAC Lossless в Spotify закрыт проприетарным DRM PlayPlay).")
                 }
                 .listRowBackground(SpotiTheme.surface)
 

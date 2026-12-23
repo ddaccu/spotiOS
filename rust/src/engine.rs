@@ -243,10 +243,7 @@ impl SpotiCoreEngine {
 
         // Auto-connect immediately if reusable credentials are already saved
         if let Some(creds) = engine.load_credentials() {
-            let eng = Arc::clone(&engine);
-            engine.rt.spawn(async move {
-                let _ = eng.connect_with_credentials(creds).await;
-            });
+            engine.spawn_connect(creds);
         }
 
         Ok(engine)
@@ -364,8 +361,9 @@ impl SpotiCoreEngine {
                 eng.save_credentials(&creds);
                 if let Err(err) = eng.connect_with_credentials(creds).await {
                     let mut live = eng.live.lock().unwrap_or_else(|p| p.into_inner());
-                    live.error = Some(format!("Connection failed: {err}"));
+                    live.error = Some(format!("{err:#}"));
                     live.connecting = false;
+                    live.connected = false;
                 }
             }
         });
@@ -387,6 +385,9 @@ impl SpotiCoreEngine {
     /// Starts one-tap Safari OAuth2 PKCE login and returns the authorization URL.
     pub fn start_oauth(self: &Arc<Self>) -> Result<String> {
         self.cancel_oauth();
+        // `TcpListener::from_std` requires an active Tokio runtime context;
+        // FFI calls arrive from Swift's GCD queue, so enter our runtime explicitly.
+        let _rt_guard = self.rt.enter();
         let start = pairing::begin_playback_oauth()?;
         let url = start.auth_url.clone();
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -403,8 +404,9 @@ impl SpotiCoreEngine {
                     let creds = Credentials::with_access_token(access_token);
                     if let Err(err) = eng.connect_with_credentials(creds).await {
                         let mut live = eng.live.lock().unwrap_or_else(|p| p.into_inner());
-                        live.error = Some(format!("Spotify login failed: {err}"));
+                        live.error = Some(format!("{err:#}"));
                         live.connecting = false;
+                        live.connected = false;
                     }
                 }
                 Err(err) => {
@@ -456,8 +458,9 @@ impl SpotiCoreEngine {
         self.rt.spawn(async move {
             if let Err(err) = eng.connect_with_credentials(credentials).await {
                 let mut live = eng.live.lock().unwrap_or_else(|p| p.into_inner());
-                live.error = Some(format!("Connection failed: {err}"));
+                live.error = Some(format!("{err:#}"));
                 live.connecting = false;
+                live.connected = false;
             }
         });
     }
@@ -553,15 +556,19 @@ impl SpotiCoreEngine {
             ..ConnectConfig::default()
         };
 
-        let (spirc, spirc_task) = Spirc::new(
-            connect_config,
-            session.clone(),
-            credentials,
-            Arc::clone(&player),
-            Arc::clone(&mixer),
+        let (spirc, spirc_task) = tokio::time::timeout(
+            Duration::from_secs(25),
+            Spirc::new(
+                connect_config,
+                session.clone(),
+                credentials,
+                Arc::clone(&player),
+                Arc::clone(&mixer),
+            ),
         )
         .await
-        .context("Spirc connect failed")?;
+        .map_err(|_| anyhow!("Таймаут подключения к Spotify (25с). Проверьте интернет или VPN."))?
+        .map_err(|e| anyhow!("Spirc connect failed: {e:#}"))?;
 
         // Persist the reusable credentials returned by Spotify (crucial when logging in via OAuth access_token!)
         if let Some(reusable) = session.cache().and_then(|c| c.credentials()) {
@@ -1061,4 +1068,30 @@ fn default_presets() -> Vec<SavedPreset> {
             .into(),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_oauth_and_pairing_work_from_non_tokio_ffi_thread() {
+        let dir = std::env::temp_dir().join(format!("spotios-test-{}", std::process::id()));
+        let eng = SpotiCoreEngine::new(dir.clone()).expect("engine init");
+
+        // Simulate Swift GCD ffiQueue (plain OS thread, not inside Tokio)
+        let eng_clone = Arc::clone(&eng);
+        let handle = std::thread::spawn(move || {
+            let url = eng_clone.start_oauth().expect("start_oauth should not panic");
+            assert!(url.starts_with("https://accounts.spotify.com/authorize?"));
+            eng_clone.cancel_oauth();
+
+            let port = eng_clone.start_pairing().expect("start_pairing should succeed");
+            assert!(port > 0);
+            eng_clone.stop_pairing();
+        });
+        handle.join().expect("FFI thread must not panic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

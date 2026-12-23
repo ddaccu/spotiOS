@@ -13,26 +13,50 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             List {
-                // Connection status pill if reconnecting
+                // Connection status pill if connecting or failed
                 if !core.state.connected {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .tint(SpotiTheme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(core.state.connecting ? "Подключение к Spotify…" : "Нет соединения")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.white)
-                            if let err = core.state.error {
-                                Text(err)
-                                    .font(.caption2)
-                                    .foregroundColor(SpotiTheme.textSecondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            if core.state.connecting {
+                                ProgressView()
+                                    .tint(SpotiTheme.accent)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
                             }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(core.state.connecting ? "Подключение к Spotify…" : "Не удалось подключиться")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white)
+                                if let err = core.state.error, !err.isEmpty {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundColor(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer()
                         }
-                        Spacer()
-                        Button("Повтор") { core.reconnect() }
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(SpotiTheme.accent)
+
+                        HStack(spacing: 12) {
+                            Button("Повторить") { core.reconnect() }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(SpotiTheme.accent.opacity(0.2))
+                                .foregroundColor(SpotiTheme.accent)
+                                .clipShape(Capsule())
+
+                            Button("Выйти / другой вход") { core.signOut() }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.1))
+                                .foregroundColor(.white)
+                                .clipShape(Capsule())
+                        }
                     }
+                    .padding(.vertical, 4)
                     .listRowBackground(SpotiTheme.surface)
                 }
 
