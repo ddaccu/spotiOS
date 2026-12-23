@@ -651,7 +651,7 @@ struct SpotiEQSheetView: View {
             Divider().background(Color.white.opacity(0.1))
 
             HStack {
-                Toggle("Soft-Knee Лимитер", isOn: Binding(
+                Toggle("Лимитер", isOn: Binding(
                     get: { store.config.limiter_enabled },
                     set: { val in
                         var cfg = store.config

@@ -1,17 +1,19 @@
-//! Self-contained Equalizer APO parametric DSP engine + L/R channel swap + soft-knee limiter
+//! Self-contained Equalizer APO parametric DSP engine + L/R channel swap + look-ahead limiter
 //! for `SpotiEQ.dylib` injected into Spotify iOS.
 //!
 //! Supports all CoreAudio PCM layouts:
 //! - Float32 planar (non-interleaved) & interleaved
 //! - Int16 planar & interleaved
-//! - Int32 (24-in-32 integer & 8.24 fixed-point AudioUnit canonical) planar & interleaved
+//! - Int24 packed or in 32-bit containers, planar & interleaved
+//! - Int32 (full-scale & 8.24 fixed-point AudioUnit canonical) planar & interleaved
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_float};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,16 @@ pub enum ChannelTarget {
     Both,
     Left,
     Right,
+}
+
+impl ChannelTarget {
+    fn mirrored(self) -> Self {
+        match self {
+            Self::Both => Self::Both,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,7 +131,7 @@ pub fn parse_equalizer_apo(text: &str) -> ApoParseResult {
     let mut preamp_db = 0.0f64;
     let mut swap_channels_directive: Option<bool> = None;
     let mut current_channel = ChannelTarget::Both;
-    let mut bands = Vec::new();
+    let mut bands: Vec<EqBand> = Vec::new();
     let mut warnings = Vec::new();
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -164,7 +176,12 @@ pub fn parse_equalizer_apo(text: &str) -> ApoParseResult {
             if (norm.contains("L=R") && norm.contains("R=L"))
                 || (norm.contains("1=2") && norm.contains("2=1"))
             {
-                swap_channels_directive = Some(true);
+                // APO runs top to bottom, but the engine always swaps before the filters.
+                // Bands above this line therefore belong to the other ear.
+                for band in &mut bands {
+                    band.channel = band.channel.mirrored();
+                }
+                swap_channels_directive = Some(!swap_channels_directive.unwrap_or(false));
             } else if norm.contains("L=L") && norm.contains("R=R") {
                 swap_channels_directive = Some(false);
             }
@@ -307,6 +324,50 @@ fn parse_apo_filter(val: &str, channel: ChannelTarget) -> Result<Option<EqBand>,
     }))
 }
 
+const GRAPHIC_EQ_BANDS: usize = 31;
+/// Filters are fitted at the rate Spotify streams in.
+const GRAPHIC_EQ_FIT_RATE: f64 = 44_100.0;
+
+/// Level of the curve at `hz`: straight lines over log frequency, flat beyond the ends.
+fn interpolate_graphic_eq(points: &[(f64, f64)], hz: f64) -> f64 {
+    let after = points.partition_point(|p| p.0 <= hz);
+    if after == 0 {
+        return points[0].1;
+    }
+    if after == points.len() {
+        return points[after - 1].1;
+    }
+    let (f0, g0) = points[after - 1];
+    let (f1, g1) = points[after];
+    g0 + (g1 - g0) * (hz / f0).ln() / (f1 / f0).ln()
+}
+
+/// Solves `a * x = b` (Gaussian elimination with partial pivoting); `b` is the last column.
+fn solve_linear(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+    let n = a.len();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        a.swap(col, pivot);
+        if a[col][col].abs() < 1e-12 {
+            return None;
+        }
+        for row in col + 1..n {
+            let factor = a[row][col] / a[col][col];
+            for k in col..=n {
+                a[row][k] -= factor * a[col][k];
+            }
+        }
+    }
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let known: f64 = (row + 1..n).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (a[row][n] - known) / a[row][row];
+    }
+    Some(x)
+}
+
+/// Converts a GraphicEQ curve into parametric bands. Neighbouring bands overlap, so their
+/// gains are fitted together (Gauss-Newton) until the sum of all bands follows the curve.
 fn parse_graphic_eq(val: &str, channel: ChannelTarget) -> Vec<EqBand> {
     let mut points: Vec<(f64, f64)> = Vec::new();
     for part in val.split(';') {
@@ -320,48 +381,87 @@ fn parse_graphic_eq(val: &str, channel: ChannelTarget) -> Vec<EqBand> {
         }
     }
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if points.len() > 31 {
-        let step = (points.len() as f64) / 31.0;
-        let mut reduced = Vec::with_capacity(31);
-        for i in 0..31 {
-            let idx = ((i as f64) * step).round() as usize;
-            if let Some(&pt) = points.get(idx.min(points.len() - 1)) {
-                reduced.push(pt);
-            }
-        }
-        points = reduced;
+    points.dedup_by(|a, b| a.0 == b.0);
+    if points.iter().all(|p| p.1.abs() < 0.05) {
+        return Vec::new();
     }
 
-    let mut bands = Vec::new();
-    for i in 0..points.len() {
-        let (f, g) = points[i];
-        if g.abs() < 0.05 {
-            continue;
+    // Peaking bands from 20 Hz to 14 kHz and a high shelf for the top.
+    const TOP_HZ: f64 = 14_000.0;
+    const RIDGE: f64 = 0.02;
+    let peaks = GRAPHIC_EQ_BANDS - 1;
+    let mut bands: Vec<EqBand> = (0..GRAPHIC_EQ_BANDS)
+        .map(|i| {
+            let is_shelf = i == peaks;
+            let step = i.min(peaks - 1) as f64 / (peaks - 1) as f64;
+            EqBand {
+                enabled: true,
+                kind: if is_shelf {
+                    FilterKind::HighShelf
+                } else {
+                    FilterKind::Peaking
+                },
+                freq_hz: 20.0 * (TOP_HZ / 20.0).powf(step),
+                gain_db: 0.0,
+                q: if is_shelf { 0.71 } else { 1.8 },
+                channel,
+            }
+        })
+        .collect();
+
+    let grid: Vec<f64> = (0..=120)
+        .map(|i| 20.0 * 1000f64.powf(f64::from(i) / 120.0))
+        .collect();
+    let response = |band: &EqBand, gain_db: f64| -> Vec<f64> {
+        let band = EqBand {
+            gain_db,
+            ..band.clone()
+        };
+        match Biquad::from_band(&band, GRAPHIC_EQ_FIT_RATE) {
+            Some(f) => grid
+                .iter()
+                .map(|&hz| f.gain_db_at(hz, GRAPHIC_EQ_FIT_RATE))
+                .collect(),
+            None => vec![0.0; grid.len()],
         }
-        let oct_lo = if i > 0 {
-            (f / points[i - 1].0).log2().abs()
-        } else if i + 1 < points.len() {
-            (points[i + 1].0 / f).log2().abs()
-        } else {
-            1.0
+    };
+
+    for _ in 0..8 {
+        let mut error: Vec<f64> = grid
+            .iter()
+            .map(|&hz| interpolate_graphic_eq(&points, hz))
+            .collect();
+        for band in &bands {
+            for (e, db) in error.iter_mut().zip(response(band, band.gain_db)) {
+                *e -= db;
+            }
+        }
+        let slopes: Vec<Vec<f64>> = bands
+            .iter()
+            .map(|band| {
+                let up = response(band, band.gain_db + 0.5);
+                let down = response(band, band.gain_db - 0.5);
+                up.iter().zip(down).map(|(u, d)| u - d).collect()
+            })
+            .collect();
+        let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+        let system: Vec<Vec<f64>> = (0..bands.len())
+            .map(|i| {
+                let mut row: Vec<f64> = slopes.iter().map(|s| dot(&slopes[i], s)).collect();
+                row[i] += RIDGE;
+                row.push(dot(&slopes[i], &error) - RIDGE * bands[i].gain_db);
+                row
+            })
+            .collect();
+        let Some(step) = solve_linear(system) else {
+            break;
         };
-        let oct_hi = if i + 1 < points.len() {
-            (points[i + 1].0 / f).log2().abs()
-        } else {
-            oct_lo
-        };
-        let bw = ((oct_lo + oct_hi) * 0.5).clamp(0.15, 2.0);
-        let two_pow = 2.0f64.powf(bw);
-        let q = (two_pow.sqrt() / (two_pow - 1.0)).clamp(0.5, 10.0);
-        bands.push(EqBand {
-            enabled: true,
-            kind: FilterKind::Peaking,
-            freq_hz: f,
-            gain_db: g,
-            q,
-            channel,
-        });
+        for (band, change) in bands.iter_mut().zip(step) {
+            band.gain_db = (band.gain_db + change).clamp(-30.0, 30.0);
+        }
     }
+
+    bands.retain(|band| band.gain_db.abs() >= 0.05);
     bands
 }
 
@@ -415,7 +515,6 @@ struct Biquad {
     a2: f64,
     z1: f64,
     z2: f64,
-    channel: ChannelTarget,
 }
 
 impl Biquad {
@@ -518,7 +617,6 @@ impl Biquad {
             a2: a2 / a0,
             z1: 0.0,
             z2: 0.0,
-            channel: band.channel,
         })
     }
 
@@ -544,164 +642,468 @@ impl Biquad {
         let den_sq = (den_re * den_re + den_im * den_im).max(1e-24);
         10.0 * (num_sq / den_sq).max(1e-24).log10()
     }
-}
 
-struct Limiter {
-    gain: f64,
-    attack: f64,
-    release: f64,
-    held: VecDeque<[f64; 2]>,
-}
-
-const THRESHOLD_DB: f64 = -0.8;
-const KNEE_DB: f64 = 2.0;
-
-fn smooth_coeff(ms: f64, sample_rate: f64) -> f64 {
-    if ms <= 0.0 {
-        1.0
-    } else {
-        1.0 - (-1.0 / (ms / 1000.0 * sample_rate)).exp()
+    /// Same frequency response, so the running state can be carried over.
+    fn same_response(&self, other: &Self) -> bool {
+        self.b0 == other.b0
+            && self.b1 == other.b1
+            && self.b2 == other.b2
+            && self.a1 == other.a1
+            && self.a2 == other.a2
     }
 }
 
-fn to_db(linear: f64) -> f64 {
-    20.0 * linear.max(1e-12).log10()
-}
+/// Highest sample rate the engine accepts; buffers are allocated for it up front so that
+/// a rate change on the audio thread never allocates.
+const MAX_SAMPLE_RATE: f64 = 384_000.0;
+const LOOKAHEAD_SECONDS: f64 = 0.006;
+const RELEASE_MS: f64 = 90.0;
+/// Peaks never leave the limiter above this level; anything below it passes unchanged.
+const CEILING_DB: f64 = -0.3;
 
 fn from_db(db: f64) -> f64 {
     10f64.powf(db / 20.0)
 }
 
-fn reduction_db(over_db: f64) -> f64 {
-    if over_db <= -KNEE_DB / 2.0 {
-        0.0
-    } else if over_db >= KNEE_DB / 2.0 {
-        over_db
-    } else {
-        let above = over_db + KNEE_DB / 2.0;
-        above * above / (2.0 * KNEE_DB)
-    }
+/// Look-ahead peak limiter. The gain is the moving average of a peak-held envelope over the
+/// look-ahead window, so it is already low enough when a peak comes out of the delay line.
+struct Limiter {
+    ceiling: f64,
+    release: f64,
+    /// Look-ahead in frames + 1: length of the delay, hold and averaging windows.
+    window: usize,
+    delay: Vec<[f64; 2]>,
+    envelope: Vec<f64>,
+    envelope_sum: f64,
+    /// How many entries of `envelope` are below 1.0.
+    reduced: usize,
+    /// Increasing gains still inside the window (sliding minimum).
+    held: VecDeque<(u64, f64)>,
+    current: f64,
+    index: usize,
+    frame: u64,
 }
 
 impl Limiter {
+    fn window_for(sample_rate: f64) -> usize {
+        ((LOOKAHEAD_SECONDS * sample_rate).round() as usize).max(1) + 1
+    }
+
     fn new(sample_rate: f64) -> Self {
-        let lookahead = ((6.0 / 1000.0 * sample_rate).round() as usize).max(1);
-        let mut held = VecDeque::with_capacity(lookahead + 1);
-        held.resize(lookahead, [0.0; 2]);
-        Self {
-            gain: 1.0,
-            attack: smooth_coeff(1.5, sample_rate),
-            release: smooth_coeff(90.0, sample_rate),
-            held,
-        }
+        let capacity = Self::window_for(MAX_SAMPLE_RATE);
+        let mut limiter = Self {
+            ceiling: from_db(CEILING_DB),
+            release: 0.0,
+            window: 0,
+            delay: Vec::with_capacity(capacity),
+            envelope: Vec::with_capacity(capacity),
+            envelope_sum: 0.0,
+            reduced: 0,
+            held: VecDeque::with_capacity(capacity + 1),
+            current: 1.0,
+            index: 0,
+            frame: 0,
+        };
+        limiter.configure(sample_rate);
+        limiter
+    }
+
+    /// Resets the limiter for a sample rate without allocating.
+    fn configure(&mut self, sample_rate: f64) {
+        self.window = Self::window_for(sample_rate);
+        self.release = 1.0 - (-1.0 / (RELEASE_MS / 1000.0 * sample_rate)).exp();
+        self.delay.clear();
+        self.delay.resize(self.window, [0.0; 2]);
+        self.envelope.clear();
+        self.envelope.resize(self.window, 1.0);
+        self.envelope_sum = self.window as f64;
+        self.reduced = 0;
+        self.held.clear();
+        self.current = 1.0;
+        self.index = 0;
+        self.frame = 0;
+    }
+
+    fn latency(&self) -> usize {
+        self.window - 1
     }
 
     #[inline]
     fn process_frame(&mut self, l: f64, r: f64) -> (f64, f64) {
         let peak = l.abs().max(r.abs());
-        let target = from_db(-reduction_db(to_db(peak) - THRESHOLD_DB));
-        let coeff = if target < self.gain {
-            self.attack
+        let needed = if peak > self.ceiling {
+            self.ceiling / peak
         } else {
-            self.release
+            1.0
         };
-        self.gain += (target - self.gain) * coeff;
 
-        self.held.push_back([l, r]);
-        let due = self.held.pop_front().unwrap_or([0.0; 2]);
+        while self.held.back().map_or(false, |&(_, gain)| gain >= needed) {
+            self.held.pop_back();
+        }
+        self.held.push_back((self.frame, needed));
+        if self
+            .held
+            .front()
+            .map_or(false, |&(at, _)| at + self.window as u64 <= self.frame)
+        {
+            self.held.pop_front();
+        }
+        let hold = self.held.front().map_or(1.0, |&(_, gain)| gain);
+
+        if hold < self.current {
+            self.current = hold;
+        } else {
+            let released = self.current + (hold - self.current) * self.release;
+            self.current = if hold - released < 1e-6 { hold } else { released };
+        }
+
+        let leaving = std::mem::replace(&mut self.envelope[self.index], self.current);
+        self.reduced -= usize::from(leaving < 1.0);
+        self.reduced += usize::from(self.current < 1.0);
+        let gain = if self.reduced == 0 {
+            // Exact again, whatever rounding error the running sum has collected.
+            self.envelope_sum = self.window as f64;
+            1.0
+        } else {
+            self.envelope_sum += self.current - leaving;
+            (self.envelope_sum / self.window as f64).min(1.0)
+        };
+
+        self.delay[self.index] = [l, r];
+        self.index += 1;
+        if self.index == self.window {
+            self.index = 0;
+        }
+        self.frame += 1;
+        let due = self.delay[self.index];
         (
-            (due[0] * self.gain).clamp(-1.0, 1.0),
-            (due[1] * self.gain).clamp(-1.0, 1.0),
+            (due[0] * gain).clamp(-1.0, 1.0),
+            (due[1] * gain).clamp(-1.0, 1.0),
         )
     }
 }
 
 // MARK: - Live Real-Time Engine
 
-struct LiveDsp {
+/// One complete set of settings with its own filter and limiter state.
+///
+/// Built on the UI thread and handed to the audio thread through [`Mailbox`].
+struct Chain {
     config: DspConfig,
     sample_rate: f64,
     preamp_linear: f64,
+    gain_l: f64,
+    gain_r: f64,
     filters_l: Vec<Biquad>,
     filters_r: Vec<Biquad>,
-    limiter: Limiter,
+    limiter: Option<Limiter>,
+    /// The settings change nothing: samples must pass bit for bit.
+    transparent: bool,
+    /// The settings can push samples over full scale.
+    can_overshoot: bool,
+    /// Link in the mailbox's list of retired chains.
+    next: AtomicPtr<Chain>,
 }
 
-impl LiveDsp {
+impl Chain {
     fn new(config: DspConfig, sample_rate: f64) -> Self {
-        let mut s = Self {
-            config,
-            sample_rate,
-            preamp_linear: 1.0,
-            filters_l: Vec::new(),
-            filters_r: Vec::new(),
-            limiter: Limiter::new(sample_rate),
+        let balance = if config.mono || config.balance.abs() <= 1e-4 {
+            0.0
+        } else {
+            config.balance.clamp(-1.0, 1.0)
         };
-        s.rebuild();
-        s
+        let mut chain = Self {
+            sample_rate,
+            preamp_linear: from_db(config.preamp_db.clamp(-24.0, 24.0)),
+            gain_l: (1.0 - balance).min(1.0),
+            gain_r: (1.0 + balance).min(1.0),
+            filters_l: Vec::with_capacity(config.bands.len()),
+            filters_r: Vec::with_capacity(config.bands.len()),
+            limiter: None,
+            transparent: false,
+            can_overshoot: false,
+            next: AtomicPtr::new(ptr::null_mut()),
+            config,
+        };
+        chain.rebuild_filters();
+
+        let has_filters = !chain.filters_l.is_empty() || !chain.filters_r.is_empty();
+        let eq_active = chain.config.enabled && (has_filters || chain.preamp_linear != 1.0);
+        chain.can_overshoot = chain.config.enabled && (has_filters || chain.preamp_linear > 1.0);
+        chain.transparent =
+            !eq_active && !chain.config.swap_channels && !chain.config.mono && balance == 0.0;
+        if chain.can_overshoot && chain.config.limiter_enabled {
+            chain.limiter = Some(Limiter::new(sample_rate));
+        }
+        chain
     }
 
-    fn rebuild(&mut self) {
-        self.preamp_linear = from_db(self.config.preamp_db.clamp(-24.0, 24.0));
+    /// Never allocates: each list holds at most one filter per band.
+    fn rebuild_filters(&mut self) {
         self.filters_l.clear();
         self.filters_r.clear();
         for band in &self.config.bands {
-            if let Some(bq) = Biquad::from_band(band, self.sample_rate) {
-                match bq.channel {
-                    ChannelTarget::Both => {
-                        self.filters_l.push(bq);
-                        self.filters_r.push(bq);
-                    }
-                    ChannelTarget::Left => self.filters_l.push(bq),
-                    ChannelTarget::Right => self.filters_r.push(bq),
+            if let Some(filter) = Biquad::from_band(band, self.sample_rate) {
+                if band.channel != ChannelTarget::Right {
+                    self.filters_l.push(filter);
+                }
+                if band.channel != ChannelTarget::Left {
+                    self.filters_r.push(filter);
                 }
             }
         }
     }
 
-    fn ensure_sample_rate(&mut self, sr: f64) {
-        if sr.is_finite() && sr >= 8_000.0 && sr <= 384_000.0 && (sr - self.sample_rate).abs() > 1.0 {
-            self.sample_rate = sr;
-            self.limiter = Limiter::new(sr);
-            self.rebuild();
+    fn set_sample_rate(&mut self, sample_rate: f64) {
+        if (sample_rate - self.sample_rate).abs() > 1.0 {
+            self.sample_rate = sample_rate;
+            self.rebuild_filters();
+            if let Some(limiter) = &mut self.limiter {
+                limiter.configure(sample_rate);
+            }
+        }
+    }
+
+    fn latency(&self) -> usize {
+        self.limiter.as_ref().map_or(0, Limiter::latency)
+    }
+
+    /// Carries over the state of the leading filters that did not change. The first changed
+    /// filter gets a different input from then on, so everything after it starts clean.
+    fn adopt_state(&mut self, old: &Self) {
+        if self.sample_rate != old.sample_rate
+            || self.config.enabled != old.config.enabled
+            || self.config.swap_channels != old.config.swap_channels
+        {
+            return;
+        }
+        for (new, old) in [
+            (&mut self.filters_l, &old.filters_l),
+            (&mut self.filters_r, &old.filters_r),
+        ] {
+            for (n, o) in new.iter_mut().zip(old) {
+                if !n.same_response(o) {
+                    break;
+                }
+                n.z1 = o.z1;
+                n.z2 = o.z2;
+            }
         }
     }
 
     #[inline]
-    fn process_stereo_frame(&mut self, mut l: f64, mut r: f64) -> (f64, f64) {
+    fn process_frame(&mut self, l: f64, r: f64) -> (f64, f64) {
+        if self.transparent {
+            return (l, r);
+        }
+        // A single NaN would otherwise stay in the filters forever.
+        let mut l = if l.is_finite() { l } else { 0.0 };
+        let mut r = if r.is_finite() { r } else { 0.0 };
+
+        // The swap comes first, so a band for "L" is heard on the left.
+        if self.config.swap_channels {
+            std::mem::swap(&mut l, &mut r);
+        }
         if self.config.enabled {
-            l *= self.preamp_linear;
-            r *= self.preamp_linear;
             for f in &mut self.filters_l {
                 l = f.process_sample(l);
             }
             for f in &mut self.filters_r {
                 r = f.process_sample(r);
             }
-        }
-        if self.config.swap_channels {
-            std::mem::swap(&mut l, &mut r);
+            // After the filters, so their state does not depend on the preamp.
+            l *= self.preamp_linear;
+            r *= self.preamp_linear;
         }
         if self.config.mono {
             let m = 0.5 * (l + r);
             l = m;
             r = m;
-        } else if self.config.balance.abs() > 1e-4 {
-            let b = self.config.balance.clamp(-1.0, 1.0);
-            l *= (1.0 - b).min(1.0);
-            r *= (1.0 + b).min(1.0);
+        } else {
+            l *= self.gain_l;
+            r *= self.gain_r;
         }
 
-        if self.config.limiter_enabled && self.config.enabled {
-            self.limiter.process_frame(l, r)
-        } else {
+        if let Some(limiter) = &mut self.limiter {
+            limiter.process_frame(l, r)
+        } else if self.can_overshoot {
             (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        } else {
+            (l, r)
         }
+    }
+}
+
+/// Hands chains between the UI and the audio thread without locks, so the audio thread
+/// never waits for the UI, never skips a buffer because of it, and never frees memory.
+struct Mailbox {
+    /// Newest settings the audio thread has not picked up yet.
+    pending: AtomicPtr<Chain>,
+    /// Chains the audio thread is done with; the UI thread frees them.
+    retired: AtomicPtr<Chain>,
+}
+
+impl Mailbox {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicPtr::new(ptr::null_mut()),
+            retired: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// UI thread: publish new settings, replacing any that were not picked up.
+    fn post(&self, chain: Box<Chain>) {
+        let unused = self.pending.swap(Box::into_raw(chain), Ordering::AcqRel);
+        if !unused.is_null() {
+            // SAFETY: a non-null `pending` came from Box::into_raw, and the swap made us its only owner.
+            drop(unsafe { Box::from_raw(unused) });
+        }
+        self.free_retired();
+    }
+
+    /// Audio thread: take the newest settings, if any.
+    fn take(&self) -> Option<Box<Chain>> {
+        let chain = self.pending.swap(ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: as in `post`.
+        (!chain.is_null()).then(|| unsafe { Box::from_raw(chain) })
+    }
+
+    /// Audio thread: give a chain back to be freed.
+    fn retire(&self, chain: Box<Chain>) {
+        let chain = Box::into_raw(chain);
+        let mut head = self.retired.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: we own `chain` until the exchange below succeeds.
+            unsafe { (*chain).next.store(head, Ordering::Relaxed) };
+            match self.retired.compare_exchange_weak(
+                head,
+                chain,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(current) => head = current,
+            }
+        }
+    }
+
+    /// UI thread: free the chains the audio thread has given back.
+    fn free_retired(&self) {
+        let mut chain = self.retired.swap(ptr::null_mut(), Ordering::Acquire);
+        while !chain.is_null() {
+            // SAFETY: the swap detached the whole list, so we are its only owner.
+            let owned = unsafe { Box::from_raw(chain) };
+            chain = owned.next.load(Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Mailbox {
+    fn drop(&mut self) {
+        drop(self.take());
+        self.free_retired();
+    }
+}
+
+const FADE_SECONDS: f64 = 0.030;
+
+/// Crossfade from the previous settings to the current ones.
+struct Fade {
+    old: Box<Chain>,
+    position: usize,
+    /// Frames to wait until the new chain's look-ahead delay is filled.
+    hold: usize,
+    length: usize,
+}
+
+impl Fade {
+    fn new_weight(&self) -> f64 {
+        let t = self.position.saturating_sub(self.hold) as f64 / self.length as f64;
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Audio-thread side of the engine.
+struct LiveDsp {
+    current: Option<Box<Chain>>,
+    fade: Option<Fade>,
+}
+
+impl LiveDsp {
+    const fn new() -> Self {
+        Self {
+            current: None,
+            fade: None,
+        }
+    }
+
+    /// Picks up new settings and follows the stream's sample rate. Call once per buffer.
+    fn begin_block(&mut self, sample_rate: f64, mailbox: &Mailbox) {
+        // Settings that arrive during a fade wait for its end; only the newest are kept.
+        if self.fade.is_none() {
+            if let Some(mut next) = mailbox.take() {
+                if let Some(old) = self.current.take() {
+                    next.set_sample_rate(old.sample_rate);
+                    if next.transparent && old.transparent {
+                        mailbox.retire(old);
+                    } else {
+                        next.adopt_state(&old);
+                        self.fade = Some(Fade {
+                            position: 0,
+                            hold: next.latency(),
+                            length: ((FADE_SECONDS * next.sample_rate) as usize).max(1),
+                            old,
+                        });
+                    }
+                }
+                self.current = Some(next);
+            }
+        }
+
+        if (8_000.0..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+            if let Some(chain) = &mut self.current {
+                chain.set_sample_rate(sample_rate);
+            }
+            if let Some(fade) = &mut self.fade {
+                fade.old.set_sample_rate(sample_rate);
+            }
+        }
+    }
+
+    fn is_transparent(&self) -> bool {
+        self.fade.is_none() && self.current.as_ref().map_or(true, |c| c.transparent)
+    }
+
+    #[inline]
+    fn process_frame(&mut self, l: f64, r: f64, mailbox: &Mailbox) -> (f64, f64) {
+        let Some(current) = &mut self.current else {
+            return (l, r);
+        };
+        let new = current.process_frame(l, r);
+        let Some(fade) = &mut self.fade else {
+            return new;
+        };
+        let old = fade.old.process_frame(l, r);
+        let weight = fade.new_weight();
+        fade.position += 1;
+        if fade.position >= fade.hold + fade.length {
+            if let Some(done) = self.fade.take() {
+                mailbox.retire(done.old);
+            }
+        }
+        (
+            old.0 + (new.0 - old.0) * weight,
+            old.1 + (new.1 - old.1) * weight,
+        )
     }
 }
 
 struct GlobalState {
     data_dir: Mutex<Option<PathBuf>>,
+    /// The settings as the UI sees them. The audio thread never touches this lock.
+    config: Mutex<DspConfig>,
+    mailbox: Mailbox,
+    /// Only audio threads lock this.
     dsp: Mutex<LiveDsp>,
     presets: Mutex<Vec<SavedPreset>>,
     frames_processed: AtomicU64,
@@ -715,13 +1117,27 @@ static STATE: OnceLock<GlobalState> = OnceLock::new();
 fn state() -> &'static GlobalState {
     STATE.get_or_init(|| GlobalState {
         data_dir: Mutex::new(None),
-        dsp: Mutex::new(LiveDsp::new(DspConfig::default(), 44_100.0)),
+        config: Mutex::new(DspConfig::default()),
+        mailbox: Mailbox::new(),
+        dsp: Mutex::new(LiveDsp::new()),
         presets: Mutex::new(default_presets()),
         frames_processed: AtomicU64::new(0),
         sample_rate: AtomicU32::new(44_100),
         format_code: AtomicU32::new(0),
         hook_code: AtomicU32::new(0),
     })
+}
+
+/// Changes the settings and sends them to the audio thread; returns the new settings.
+fn update_config(change: impl FnOnce(&mut DspConfig)) -> DspConfig {
+    let st = state();
+    let mut config = st.config.lock().unwrap_or_else(|p| p.into_inner());
+    change(&mut config);
+    let sample_rate = f64::from(st.sample_rate.load(Ordering::Relaxed));
+    // Posted under the lock, so the settings arrive in the order they were made.
+    st.mailbox
+        .post(Box::new(Chain::new(config.clone(), sample_rate)));
+    config.clone()
 }
 
 fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -782,6 +1198,32 @@ fn record_stats(frames: usize, sample_rate: f64, format_code: u32, hook_code: u3
     st.hook_code.store(hook_code, Ordering::Relaxed);
 }
 
+/// Runs the engine over one buffer. `load` reads frame `i` as full-scale ±1.0, `store` writes it back.
+fn process_frames(
+    frames: usize,
+    sample_rate: f64,
+    format_code: u32,
+    hook_code: u32,
+    load: impl Fn(usize) -> (f64, f64),
+    store: impl Fn(usize, f64, f64),
+) {
+    record_stats(frames, sample_rate, format_code, hook_code);
+    let st = state();
+    // Taken only if two audio streams render at the same moment; the UI never holds it.
+    let Ok(mut dsp) = st.dsp.try_lock() else {
+        return;
+    };
+    dsp.begin_block(sample_rate, &st.mailbox);
+    if dsp.is_transparent() {
+        return;
+    }
+    for i in 0..frames {
+        let (l, r) = load(i);
+        let (l, r) = dsp.process_frame(l, r, &st.mailbox);
+        store(i, l, r);
+    }
+}
+
 /// Process planar (non-interleaved) Float32 stereo buffers in-place.
 #[no_mangle]
 pub unsafe extern "C" fn spotieq_process_f32_planar(
@@ -794,18 +1236,17 @@ pub unsafe extern "C" fn spotieq_process_f32_planar(
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
         return;
     }
-    record_stats(frame_count, sample_rate, 1, hook_code);
-    let Ok(mut dsp) = state().dsp.try_lock() else {
-        return;
-    };
-    dsp.ensure_sample_rate(sample_rate);
-    let left = std::slice::from_raw_parts_mut(left_ptr, frame_count);
-    let right = std::slice::from_raw_parts_mut(right_ptr, frame_count);
-    for i in 0..frame_count {
-        let (l, r) = dsp.process_stereo_frame(f64::from(left[i]), f64::from(right[i]));
-        left[i] = l as f32;
-        right[i] = r as f32;
-    }
+    process_frames(
+        frame_count,
+        sample_rate,
+        1,
+        hook_code,
+        |i| unsafe { (f64::from(*left_ptr.add(i)), f64::from(*right_ptr.add(i))) },
+        |i, l, r| unsafe {
+            *left_ptr.add(i) = l as f32;
+            *right_ptr.add(i) = r as f32;
+        },
+    );
 }
 
 /// Process interleaved Float32 stereo buffer in-place.
@@ -819,17 +1260,25 @@ pub unsafe extern "C" fn spotieq_process_f32_interleaved(
     if ptr.is_null() || frame_count == 0 {
         return;
     }
-    record_stats(frame_count, sample_rate, 2, hook_code);
-    let Ok(mut dsp) = state().dsp.try_lock() else {
-        return;
-    };
-    dsp.ensure_sample_rate(sample_rate);
-    let samples = std::slice::from_raw_parts_mut(ptr, frame_count * 2);
-    for frame in samples.chunks_exact_mut(2) {
-        let (l, r) = dsp.process_stereo_frame(f64::from(frame[0]), f64::from(frame[1]));
-        frame[0] = l as f32;
-        frame[1] = r as f32;
-    }
+    process_frames(
+        frame_count,
+        sample_rate,
+        2,
+        hook_code,
+        |i| unsafe { (f64::from(*ptr.add(2 * i)), f64::from(*ptr.add(2 * i + 1))) },
+        |i, l, r| unsafe {
+            *ptr.add(2 * i) = l as f32;
+            *ptr.add(2 * i + 1) = r as f32;
+        },
+    );
+}
+
+const I16_SCALE: f64 = 32_768.0;
+
+// Reading and writing use the same scale, so untouched samples survive the round trip.
+// The float-to-int `as` casts below saturate, which takes care of +1.0.
+fn to_i16(x: f64) -> i16 {
+    (x * I16_SCALE).round() as i16
 }
 
 /// Process interleaved Int16 stereo buffer in-place.
@@ -843,18 +1292,22 @@ pub unsafe extern "C" fn spotieq_process_i16_interleaved(
     if ptr.is_null() || frame_count == 0 {
         return;
     }
-    record_stats(frame_count, sample_rate, 3, hook_code);
-    let Ok(mut dsp) = state().dsp.try_lock() else {
-        return;
-    };
-    dsp.ensure_sample_rate(sample_rate);
-    let samples = std::slice::from_raw_parts_mut(ptr, frame_count * 2);
-    const INV: f64 = 1.0 / 32768.0;
-    for frame in samples.chunks_exact_mut(2) {
-        let (l, r) = dsp.process_stereo_frame(f64::from(frame[0]) * INV, f64::from(frame[1]) * INV);
-        frame[0] = (l * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-        frame[1] = (r * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-    }
+    process_frames(
+        frame_count,
+        sample_rate,
+        3,
+        hook_code,
+        |i| unsafe {
+            (
+                f64::from(*ptr.add(2 * i)) / I16_SCALE,
+                f64::from(*ptr.add(2 * i + 1)) / I16_SCALE,
+            )
+        },
+        |i, l, r| unsafe {
+            *ptr.add(2 * i) = to_i16(l);
+            *ptr.add(2 * i + 1) = to_i16(r);
+        },
+    );
 }
 
 /// Process planar Int16 stereo buffers in-place.
@@ -869,23 +1322,35 @@ pub unsafe extern "C" fn spotieq_process_i16_planar(
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
         return;
     }
-    record_stats(frame_count, sample_rate, 4, hook_code);
-    let Ok(mut dsp) = state().dsp.try_lock() else {
-        return;
-    };
-    dsp.ensure_sample_rate(sample_rate);
-    let left = std::slice::from_raw_parts_mut(left_ptr, frame_count);
-    let right = std::slice::from_raw_parts_mut(right_ptr, frame_count);
-    const INV: f64 = 1.0 / 32768.0;
-    for i in 0..frame_count {
-        let (l, r) = dsp.process_stereo_frame(f64::from(left[i]) * INV, f64::from(right[i]) * INV);
-        left[i] = (l * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-        right[i] = (r * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+    process_frames(
+        frame_count,
+        sample_rate,
+        4,
+        hook_code,
+        |i| unsafe {
+            (
+                f64::from(*left_ptr.add(i)) / I16_SCALE,
+                f64::from(*right_ptr.add(i)) / I16_SCALE,
+            )
+        },
+        |i, l, r| unsafe {
+            *left_ptr.add(i) = to_i16(l);
+            *right_ptr.add(i) = to_i16(r);
+        },
+    );
+}
+
+/// Value of 1.0 in an Int32 stream: full scale, or `frac_bits` fraction bits (24 for 8.24).
+fn i32_scale(frac_bits: u32) -> f64 {
+    if frac_bits > 0 && frac_bits <= 30 {
+        (1u64 << frac_bits) as f64
+    } else {
+        2_147_483_648.0
     }
 }
 
-/// Process planar Int32 (24-in-32 or 8.24 fixed-point) stereo buffers in-place.
-/// `frac_bits`: 0 for full-scale Int32 (24-in-32 left-aligned), 24 for Apple 8.24 fixed-point.
+/// Process planar Int32 (full-scale or fixed-point) stereo buffers in-place.
+/// `frac_bits`: 0 for full-scale Int32 (also 24-in-32 left-aligned), 24 for Apple 8.24 fixed-point.
 #[no_mangle]
 pub unsafe extern "C" fn spotieq_process_i32_planar(
     left_ptr: *mut i32,
@@ -898,29 +1363,26 @@ pub unsafe extern "C" fn spotieq_process_i32_planar(
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
         return;
     }
-    record_stats(frame_count, sample_rate, 5, hook_code);
-    let Ok(mut dsp) = state().dsp.try_lock() else {
-        return;
-    };
-    dsp.ensure_sample_rate(sample_rate);
-    let scale = if frac_bits > 0 && frac_bits <= 30 {
-        (1u64 << frac_bits) as f64
-    } else {
-        2_147_483_648.0
-    };
-    let inv = 1.0 / scale;
-    let max_out = (scale - 1.0).min(i32::MAX as f64);
-    let min_out = (-scale).max(i32::MIN as f64);
-    let left = std::slice::from_raw_parts_mut(left_ptr, frame_count);
-    let right = std::slice::from_raw_parts_mut(right_ptr, frame_count);
-    for i in 0..frame_count {
-        let (l, r) = dsp.process_stereo_frame(f64::from(left[i]) * inv, f64::from(right[i]) * inv);
-        left[i] = (l * scale).round().clamp(min_out, max_out) as i32;
-        right[i] = (r * scale).round().clamp(min_out, max_out) as i32;
-    }
+    let scale = i32_scale(frac_bits);
+    process_frames(
+        frame_count,
+        sample_rate,
+        5,
+        hook_code,
+        |i| unsafe {
+            (
+                f64::from(*left_ptr.add(i)) / scale,
+                f64::from(*right_ptr.add(i)) / scale,
+            )
+        },
+        |i, l, r| unsafe {
+            *left_ptr.add(i) = (l * scale).round() as i32;
+            *right_ptr.add(i) = (r * scale).round() as i32;
+        },
+    );
 }
 
-/// Process interleaved Int32 (24-in-32 or 8.24 fixed-point) stereo buffer in-place.
+/// Process interleaved Int32 (full-scale or fixed-point) stereo buffer in-place.
 #[no_mangle]
 pub unsafe extern "C" fn spotieq_process_i32_interleaved(
     ptr: *mut i32,
@@ -932,25 +1394,68 @@ pub unsafe extern "C" fn spotieq_process_i32_interleaved(
     if ptr.is_null() || frame_count == 0 {
         return;
     }
-    record_stats(frame_count, sample_rate, 6, hook_code);
-    let Ok(mut dsp) = state().dsp.try_lock() else {
+    let scale = i32_scale(frac_bits);
+    process_frames(
+        frame_count,
+        sample_rate,
+        6,
+        hook_code,
+        |i| unsafe {
+            (
+                f64::from(*ptr.add(2 * i)) / scale,
+                f64::from(*ptr.add(2 * i + 1)) / scale,
+            )
+        },
+        |i, l, r| unsafe {
+            *ptr.add(2 * i) = (l * scale).round() as i32;
+            *ptr.add(2 * i + 1) = (r * scale).round() as i32;
+        },
+    );
+}
+
+const I24_SCALE: f64 = 8_388_608.0;
+
+unsafe fn load_i24(ptr: *const u8) -> f64 {
+    let v = i32::from_le_bytes([0, *ptr, *ptr.add(1), *ptr.add(2)]) >> 8;
+    f64::from(v) / I24_SCALE
+}
+
+unsafe fn store_i24(ptr: *mut u8, x: f64, sign_extend: bool) {
+    let v = (x * I24_SCALE).round().clamp(-I24_SCALE, I24_SCALE - 1.0) as i32;
+    let bytes = v.to_le_bytes();
+    let count = if sign_extend { 4 } else { 3 };
+    ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, count);
+}
+
+/// Process little-endian 24-bit stereo in-place, packed or in 32-bit containers.
+/// `left_ptr` / `right_ptr` point at the lowest of the three sample bytes and `stride` is the
+/// distance in bytes to the next frame. With `sign_extend` the byte above the sample is
+/// written too (24 bits in the low part of a 32-bit container).
+#[no_mangle]
+pub unsafe extern "C" fn spotieq_process_i24(
+    left_ptr: *mut u8,
+    right_ptr: *mut u8,
+    stride: usize,
+    sign_extend: bool,
+    frame_count: usize,
+    sample_rate: f64,
+    hook_code: u32,
+) {
+    if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
         return;
-    };
-    dsp.ensure_sample_rate(sample_rate);
-    let scale = if frac_bits > 0 && frac_bits <= 30 {
-        (1u64 << frac_bits) as f64
-    } else {
-        2_147_483_648.0
-    };
-    let inv = 1.0 / scale;
-    let max_out = (scale - 1.0).min(i32::MAX as f64);
-    let min_out = (-scale).max(i32::MIN as f64);
-    let samples = std::slice::from_raw_parts_mut(ptr, frame_count * 2);
-    for frame in samples.chunks_exact_mut(2) {
-        let (l, r) = dsp.process_stereo_frame(f64::from(frame[0]) * inv, f64::from(frame[1]) * inv);
-        frame[0] = (l * scale).round().clamp(min_out, max_out) as i32;
-        frame[1] = (r * scale).round().clamp(min_out, max_out) as i32;
     }
+    let interleaved = (right_ptr as usize).wrapping_sub(left_ptr as usize) < stride;
+    process_frames(
+        frame_count,
+        sample_rate,
+        if interleaved { 6 } else { 5 },
+        hook_code,
+        |i| unsafe { (load_i24(left_ptr.add(i * stride)), load_i24(right_ptr.add(i * stride))) },
+        |i, l, r| unsafe {
+            store_i24(left_ptr.add(i * stride), l, sign_extend);
+            store_i24(right_ptr.add(i * stride), r, sign_extend);
+        },
+    );
 }
 
 // MARK: - C-FFI Config & UI Bridge
@@ -976,9 +1481,7 @@ pub unsafe extern "C" fn spotieq_init(data_dir_cstr: *const c_char) {
     *st.data_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
 
     if let Some(cfg) = load_json::<DspConfig>(&dir.join("dsp.json")) {
-        let mut dsp = st.dsp.lock().unwrap_or_else(|p| p.into_inner());
-        dsp.config = cfg;
-        dsp.rebuild();
+        update_config(|config| *config = cfg);
     }
     if let Some(presets) = load_json::<Vec<SavedPreset>>(&dir.join("presets.json")) {
         *st.presets.lock().unwrap_or_else(|p| p.into_inner()) = presets;
@@ -988,7 +1491,8 @@ pub unsafe extern "C" fn spotieq_init(data_dir_cstr: *const c_char) {
 #[no_mangle]
 pub unsafe extern "C" fn spotieq_get_snapshot() -> *mut c_char {
     let st = state();
-    let cfg = st.dsp.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
+    st.mailbox.free_retired();
+    let cfg = st.config.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let presets = st.presets.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let snap = TweakSnapshot {
         dsp: cfg,
@@ -999,6 +1503,13 @@ pub unsafe extern "C" fn spotieq_get_snapshot() -> *mut c_char {
         hook_code: st.hook_code.load(Ordering::Relaxed),
     };
     to_c_string(serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
+}
+
+fn save_config(cfg: &DspConfig) {
+    let dir = state().data_dir.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(dir) = dir {
+        save_json(&dir.join("dsp.json"), cfg);
+    }
 }
 
 #[no_mangle]
@@ -1012,13 +1523,8 @@ pub unsafe extern "C" fn spotieq_set_config(json_cstr: *const c_char) -> bool {
     let Ok(cfg) = serde_json::from_str::<DspConfig>(s) else {
         return false;
     };
-    let st = state();
-    if let Some(dir) = st.data_dir.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        save_json(&dir.join("dsp.json"), &cfg);
-    }
-    let mut dsp = st.dsp.lock().unwrap_or_else(|p| p.into_inner());
-    dsp.config = cfg;
-    dsp.rebuild();
+    let updated_cfg = update_config(|config| *config = cfg);
+    save_config(&updated_cfg);
     true
 }
 
@@ -1039,28 +1545,22 @@ pub unsafe extern "C" fn spotieq_apply_apo_text(
     };
 
     let parsed = parse_equalizer_apo(&raw_text);
-    let st = state();
-    let updated_cfg = {
-        let mut dsp = st.dsp.lock().unwrap_or_else(|p| p.into_inner());
-        dsp.config.preamp_db = parsed.preamp_db;
-        dsp.config.bands = parsed.bands.clone();
+    let updated_cfg = update_config(|config| {
+        config.preamp_db = parsed.preamp_db;
+        config.bands = parsed.bands.clone();
         if let Some(swap) = parsed.swap_channels_directive {
-            dsp.config.swap_channels = swap;
+            config.swap_channels = swap;
         }
-        dsp.config.active_preset_name = name;
-        dsp.config.raw_apo_text = raw_text;
-        dsp.rebuild();
-        dsp.config.clone()
-    };
-    if let Some(dir) = st.data_dir.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        save_json(&dir.join("dsp.json"), &updated_cfg);
-    }
+        config.active_preset_name = name;
+        config.raw_apo_text = raw_text;
+    });
+    save_config(&updated_cfg);
     to_c_string(serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into()))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spotieq_format_apo_text() -> *mut c_char {
-    let cfg = state().dsp.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
+    let cfg = state().config.lock().unwrap_or_else(|p| p.into_inner()).clone();
     to_c_string(format_equalizer_apo(&cfg))
 }
 
@@ -1125,23 +1625,21 @@ pub unsafe extern "C" fn spotieq_eval_curve(
     }
     let freqs = std::slice::from_raw_parts(freqs_hz, count);
     let out = std::slice::from_raw_parts_mut(out_db, count);
-    let (cfg, sr) = {
-        let dsp = state().dsp.lock().unwrap_or_else(|p| p.into_inner());
-        (dsp.config.clone(), dsp.sample_rate)
-    };
+    let cfg = state().config.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let sr = f64::from(state().sample_rate.load(Ordering::Relaxed));
     if !cfg.enabled {
         out.fill(0.0);
         return;
     }
-    let filters: Vec<Biquad> = cfg
+    let filters: Vec<(ChannelTarget, Biquad)> = cfg
         .bands
         .iter()
-        .filter_map(|b| Biquad::from_band(b, sr))
+        .filter_map(|b| Some((b.channel, Biquad::from_band(b, sr)?)))
         .collect();
     for (i, &hz) in freqs.iter().enumerate() {
         let mut db = cfg.preamp_db;
-        for f in &filters {
-            db += if f.channel == ChannelTarget::Both {
+        for (channel, f) in &filters {
+            db += if *channel == ChannelTarget::Both {
                 f.gain_db_at(hz, sr)
             } else {
                 0.5 * f.gain_db_at(hz, sr)
@@ -1162,31 +1660,304 @@ pub unsafe extern "C" fn spotieq_free_string(ptr: *mut c_char) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn swaps_channels_across_f32_i16_and_i32_formats() {
-        {
-            let mut dsp = state().dsp.lock().unwrap();
-            dsp.config = DspConfig {
-                enabled: false,
-                swap_channels: true,
-                limiter_enabled: false,
-                ..DspConfig::default()
-            };
-            dsp.rebuild();
-        }
-        let mut l = [0.25f32, 0.5];
-        let mut r = [-0.75f32, -0.1];
-        unsafe {
-            spotieq_process_f32_planar(l.as_mut_ptr(), r.as_mut_ptr(), 2, 44_100.0, 1);
-        }
-        assert!((l[0] - (-0.75)).abs() < 1e-5);
-        assert!((r[0] - 0.25).abs() < 1e-5);
+    const SR: f64 = 44_100.0;
 
-        let mut i16_buf = [1000i16, -2000i16];
-        unsafe {
-            spotieq_process_i16_interleaved(i16_buf.as_mut_ptr(), 1, 44_100.0, 2);
+    fn band(kind: FilterKind, freq_hz: f64, gain_db: f64, q: f64) -> EqBand {
+        EqBand {
+            enabled: true,
+            kind,
+            freq_hz,
+            gain_db,
+            q,
+            channel: ChannelTarget::Both,
         }
-        assert!(i16_buf[0] < -1990 && i16_buf[1] > 990);
+    }
+
+    /// An engine with its own mailbox, so tests do not share the global state.
+    struct Rig {
+        dsp: LiveDsp,
+        mailbox: Mailbox,
+        sample_rate: f64,
+    }
+
+    impl Rig {
+        fn new(config: DspConfig) -> Self {
+            let rig = Self {
+                dsp: LiveDsp::new(),
+                mailbox: Mailbox::new(),
+                sample_rate: SR,
+            };
+            rig.set(config);
+            rig
+        }
+
+        fn set(&self, config: DspConfig) {
+            self.mailbox.post(Box::new(Chain::new(config, SR)));
+        }
+
+        fn run(&mut self, input: &[(f64, f64)]) -> Vec<(f64, f64)> {
+            let mut out = Vec::with_capacity(input.len());
+            for block in input.chunks(512) {
+                self.dsp.begin_block(self.sample_rate, &self.mailbox);
+                for &(l, r) in block {
+                    out.push(self.dsp.process_frame(l, r, &self.mailbox));
+                }
+            }
+            out
+        }
+    }
+
+    fn sine(hz: f64, level: f64, start: usize, frames: usize) -> Vec<(f64, f64)> {
+        (start..start + frames)
+            .map(|i| {
+                let x = level * (2.0 * PI * hz * i as f64 / SR).sin();
+                (x, x)
+            })
+            .collect()
+    }
+
+    fn largest_step(samples: &[(f64, f64)]) -> f64 {
+        samples
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).abs())
+            .fold(0.0, f64::max)
+    }
+
+    fn peak(samples: &[(f64, f64)]) -> f64 {
+        samples
+            .iter()
+            .map(|s| s.0.abs().max(s.1.abs()))
+            .fold(0.0, f64::max)
+    }
+
+    /// The only test that uses the global state: the exported functions, format by format.
+    #[test]
+    fn exported_functions_bypass_exactly_and_swap_every_format() {
+        let i16_all: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        let i24_values = [-8_388_608i32, -8_388_607, -4_000_001, -1, 0, 1, 4_000_001, 8_388_607];
+        let frames24 = i24_values.len() / 2;
+        let packed24 = |swapped: bool| -> Vec<u8> {
+            i24_values
+                .chunks(2)
+                .flat_map(|f| if swapped { [f[1], f[0]] } else { [f[0], f[1]] })
+                .flat_map(|v| v.to_le_bytes()[..3].to_vec())
+                .collect()
+        };
+        let wide24 = |swapped: bool| -> Vec<u8> {
+            i24_values
+                .chunks(2)
+                .flat_map(|f| if swapped { [f[1], f[0]] } else { [f[0], f[1]] })
+                .flat_map(|v| v.to_le_bytes().to_vec())
+                .collect()
+        };
+        let i32_in = [i32::MIN, i32::MAX, -123_456_789, 987_654_321];
+        let f32_in = [0.25f32, -0.75, 1.0, -1.0];
+
+        for swapped in [false, true] {
+            // Swapping off is the Flat preset: EQ and limiter are on but have nothing to do.
+            update_config(|c| {
+                *c = DspConfig {
+                    swap_channels: swapped,
+                    ..DspConfig::default()
+                }
+            });
+            // Play out the crossfade from the previous settings.
+            let mut warm_up = vec![0.0f32; 2 * 4096];
+            unsafe {
+                spotieq_process_f32_interleaved(warm_up.as_mut_ptr(), 4096, SR, 1);
+                spotieq_process_f32_interleaved(warm_up.as_mut_ptr(), 4096, SR, 1);
+            }
+            let pick = |i: usize| if swapped { i ^ 1 } else { i };
+
+            let mut a = i16_all.clone();
+            unsafe { spotieq_process_i16_interleaved(a.as_mut_ptr(), a.len() / 2, SR, 1) };
+            assert!((0..a.len()).all(|i| a[i] == i16_all[pick(i)]));
+
+            let mut b = packed24(false);
+            let p = b.as_mut_ptr();
+            unsafe { spotieq_process_i24(p, p.add(3), 6, false, frames24, SR, 1) };
+            assert_eq!(b, packed24(swapped));
+
+            let mut c = wide24(false);
+            let p = c.as_mut_ptr();
+            unsafe { spotieq_process_i24(p, p.add(4), 8, true, frames24, SR, 1) };
+            assert_eq!(c, wide24(swapped));
+
+            let mut d = i32_in;
+            unsafe { spotieq_process_i32_interleaved(d.as_mut_ptr(), 2, SR, 0, 1) };
+            assert!((0..4).all(|i| d[i] == i32_in[pick(i)]));
+
+            let mut e = f32_in;
+            unsafe { spotieq_process_f32_interleaved(e.as_mut_ptr(), 2, SR, 1) };
+            assert!((0..4).all(|i| e[i] == f32_in[pick(i)]));
+
+            // The UI holding its lock must not make the audio thread skip a buffer.
+            let guard = state().config.lock().unwrap();
+            let (mut l, mut r) = ([0.5f32], [-0.25f32]);
+            unsafe { spotieq_process_f32_planar(l.as_mut_ptr(), r.as_mut_ptr(), 1, SR, 1) };
+            drop(guard);
+            assert_eq!((l[0], r[0]), if swapped { (-0.25, 0.5) } else { (0.5, -0.25) });
+        }
+    }
+
+    #[test]
+    fn changing_settings_does_not_click() {
+        let eq = |gain| DspConfig {
+            preamp_db: -6.0,
+            bands: vec![band(FilterKind::LowShelf, 105.0, gain, 0.71)],
+            ..DspConfig::default()
+        };
+        let swap = DspConfig {
+            swap_channels: true,
+            ..DspConfig::default()
+        };
+        let input = sine(50.0, 0.25, 0, 20_000);
+        let normal = largest_step(&input);
+        // Different gain, EQ off, a limiter that comes and goes, swap.
+        for (from, to) in [
+            (eq(6.0), eq(4.0)),
+            (eq(6.0), DspConfig::default()),
+            (DspConfig::default(), eq(6.0)),
+            (eq(6.0), swap),
+        ] {
+            let mut rig = Rig::new(from);
+            let mut out = rig.run(&input[..10_000]);
+            rig.set(to);
+            out.extend(rig.run(&input[10_000..]));
+            let step = largest_step(&out[8_000..]);
+            assert!(step < 1.5 * normal, "step {step} vs {normal}");
+        }
+    }
+
+    #[test]
+    fn unchanged_filters_keep_running() {
+        let config = DspConfig {
+            preamp_db: -6.0,
+            bands: vec![band(FilterKind::LowShelf, 105.0, 6.0, 0.71)],
+            ..DspConfig::default()
+        };
+        let input = sine(50.0, 0.25, 0, 20_000);
+        let expected = Rig::new(config.clone()).run(&input);
+        let mut rig = Rig::new(config.clone());
+        let mut out = rig.run(&input[..10_000]);
+        rig.set(config);
+        out.extend(rig.run(&input[10_000..]));
+        for (a, b) in out.iter().zip(&expected) {
+            assert!((a.0 - b.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn newest_settings_win_after_rapid_changes() {
+        let preamp = |db| DspConfig {
+            preamp_db: db,
+            ..DspConfig::default()
+        };
+        let mut rig = Rig::new(preamp(0.0));
+        for i in 0..200 {
+            rig.set(preamp(-f64::from(i % 24)));
+            rig.run(&sine(100.0, 0.1, 0, 100));
+        }
+        rig.set(preamp(-6.0));
+        let out = rig.run(&vec![(0.5, 0.5); 10_000]);
+        assert!((out[9_999].0 - 0.5 * from_db(-6.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn limiter_holds_peaks_and_leaves_the_rest_alone() {
+        let ceiling = from_db(CEILING_DB);
+        // Noise bursts with sharp attacks, up to +12 dB over full scale.
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(seed) / f64::from(u32::MAX) * 2.0 - 1.0
+        };
+        let bursts: Vec<(f64, f64)> = (0..60_000)
+            .map(|i| {
+                let decay = (-f64::from(i % 8_000) / 300.0).exp();
+                (4.0 * noise() * decay, 4.0 * noise() * decay)
+            })
+            .collect();
+        let mut limiter = Limiter::new(SR);
+        let out: Vec<_> = bursts.iter().map(|s| limiter.process_frame(s.0, s.1)).collect();
+        assert!(peak(&bursts) > 3.0);
+        assert!(peak(&out) <= ceiling + 1e-9, "peak {}", peak(&out));
+
+        // Below the ceiling only the delay remains.
+        let quiet = sine(997.0, 0.96, 0, 5_000);
+        let mut limiter = Limiter::new(SR);
+        let out: Vec<_> = quiet.iter().map(|s| limiter.process_frame(s.0, s.1)).collect();
+        assert_eq!(out[limiter.latency()..], quiet[..quiet.len() - limiter.latency()]);
+    }
+
+    #[test]
+    fn filters_follow_the_stream_sample_rate() {
+        let mut rig = Rig::new(DspConfig {
+            bands: vec![band(FilterKind::Peaking, 1_000.0, 9.0, 4.0)],
+            ..DspConfig::default()
+        });
+        rig.run(&[(0.0, 0.0)]);
+        rig.sample_rate = 48_000.0;
+        rig.run(&[(0.0, 0.0)]);
+        let chain = rig.dsp.current.as_ref().unwrap();
+        assert!((chain.filters_l[0].gain_db_at(1_000.0, 48_000.0) - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn per_ear_band_is_heard_on_its_own_side_when_swapped() {
+        let mut left_only = band(FilterKind::LowShelf, 200.0, -20.0, 0.71);
+        left_only.channel = ChannelTarget::Left;
+        let mut rig = Rig::new(DspConfig {
+            swap_channels: true,
+            bands: vec![left_only],
+            ..DspConfig::default()
+        });
+        let out = rig.run(&vec![(0.1, 0.2); 20_000]);
+        let (l, r) = out[19_999];
+        assert!((l - 0.02).abs() < 1e-6, "left {l}");
+        assert!((r - 0.1).abs() < 1e-6, "right {r}");
+    }
+
+    #[test]
+    fn apo_copy_applies_in_file_order() {
+        let before = parse_equalizer_apo(
+            "Copy: L=R R=L\nChannel: L\nFilter 1: ON PK Fc 100 Hz Gain 4 dB Q 1\n",
+        );
+        assert_eq!(before.swap_channels_directive, Some(true));
+        assert_eq!(before.bands[0].channel, ChannelTarget::Left);
+
+        let after = parse_equalizer_apo(
+            "Channel: L\nFilter 1: ON PK Fc 100 Hz Gain 4 dB Q 1\nCopy: L=R R=L\n",
+        );
+        assert_eq!(after.swap_channels_directive, Some(true));
+        assert_eq!(after.bands[0].channel, ChannelTarget::Right);
+    }
+
+    #[test]
+    fn graphic_eq_bands_add_up_to_the_curve() {
+        let headphone = |f: f64| {
+            let bump = |centre: f64, width: f64| (-(f / centre).log2().powi(2) / width).exp();
+            -6.0 + 5.0 * bump(60.0, 3.0) + 3.0 * bump(3_000.0, 0.5) - 4.0 * bump(8_000.0, 0.2)
+        };
+        let curves: [&dyn Fn(f64) -> f64; 3] = [&|_| 6.0, &|_| -6.0, &headphone];
+        for curve in curves {
+            let points: Vec<String> = (0..127)
+                .map(|i| 20.0 * 1000f64.powf(f64::from(i) / 126.0))
+                .map(|f| format!("{f:.2} {:.2}", curve(f)))
+                .collect();
+            let parsed = parse_equalizer_apo(&format!("GraphicEQ: {}", points.join("; ")));
+            assert!(parsed.bands.len() <= GRAPHIC_EQ_BANDS);
+            let filters: Vec<Biquad> = parsed
+                .bands
+                .iter()
+                .filter_map(|b| Biquad::from_band(b, SR))
+                .collect();
+            for i in 0..400 {
+                let hz = 20.0 * 900f64.powf(f64::from(i) / 399.0);
+                let db: f64 = filters.iter().map(|f| f.gain_db_at(hz, SR)).sum();
+                assert!((db - curve(hz)).abs() < 0.5, "{hz:.0} Hz: {db:.2} vs {:.2}", curve(hz));
+            }
+        }
     }
 
     #[test]

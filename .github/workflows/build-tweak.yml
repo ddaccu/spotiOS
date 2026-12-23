@@ -202,8 +202,11 @@ jobs:
               float l[2] = { 0.4f, 0.2f };
               float r[2] = { -0.6f, -0.1f };
               proc(l, r, 2, 44100.0, 1);
-              // Note: limiter has a 6ms lookahead, disable limiter check or verify swap via config
               printf("Processed sample[0]: L=%.4f R=%.4f\n", l[0], r[0]);
+              if (l[0] != -0.6f || r[0] != 0.4f) {
+                  fprintf(stderr, "channel swap is not exact\n");
+                  return 5;
+              }
 
               // Exercise fishhook-rebound AudioUnitSetProperty against a real RemoteIO AudioUnit
               AudioComponentDescription desc = {0};

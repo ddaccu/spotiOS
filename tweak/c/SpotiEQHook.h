@@ -68,6 +68,18 @@ void spotieq_process_i32_interleaved(
     uint32_t hook_code
 );
 
+// 24-bit little-endian, packed or in 32-bit containers. The pointers address the lowest sample
+// byte, stride is the distance in bytes between frames, sign_extend also writes the byte above.
+void spotieq_process_i24(
+    uint8_t *left_ptr,
+    uint8_t *right_ptr,
+    size_t stride,
+    bool sign_extend,
+    size_t frame_count,
+    double sample_rate,
+    uint32_t hook_code
+);
+
 // Swift UI entrypoint (@_cdecl("spotieq_install_ui"))
 void spotieq_install_ui(void);
 
