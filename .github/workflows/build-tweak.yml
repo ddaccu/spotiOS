@@ -107,9 +107,9 @@ jobs:
             exit 1
           fi
 
-          echo "=== __mod_init_func constructor check ==="
-          otool -l "$DYLIB" | grep -E "sectname __mod_init_func|LC_BUILD_VERSION|platform|minos" || true
-          otool -l "$DYLIB" | grep -q "__mod_init_func"
+          echo "=== constructor section check (__init_offsets or __mod_init_func) ==="
+          otool -l "$DYLIB" | grep -E "sectname (__mod_init_func|__init_offsets)|LC_BUILD_VERSION|platform|minos" || true
+          otool -l "$DYLIB" | grep -q -E "__mod_init_func|__init_offsets"
 
           echo "=== codesign verify ==="
           codesign --verify --verbose=2 "$DYLIB"
