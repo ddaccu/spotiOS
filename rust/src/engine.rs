@@ -447,11 +447,19 @@ impl SpotiCoreEngine {
         let Some(creds) = self.load_credentials() else {
             bail!("Not signed in");
         };
+        self.spawn_connect(creds);
+        Ok(())
+    }
+
+    fn spawn_connect(self: &Arc<Self>, credentials: Credentials) {
         let eng = Arc::clone(self);
         self.rt.spawn(async move {
-            let _ = eng.connect_with_credentials(creds).await;
+            if let Err(err) = eng.connect_with_credentials(credentials).await {
+                let mut live = eng.live.lock().unwrap_or_else(|p| p.into_inner());
+                live.error = Some(format!("Connection failed: {err}"));
+                live.connecting = false;
+            }
         });
-        Ok(())
     }
 
     async fn connect_with_credentials(self: &Arc<Self>, credentials: Credentials) -> Result<()> {
@@ -683,10 +691,10 @@ impl SpotiCoreEngine {
                 let mut live = eng_reconnect.live.lock().unwrap_or_else(|p| p.into_inner());
                 live.connected = false;
             }
-            // Wait briefly and auto-reconnect with saved reusable credentials
+            // Wait briefly and schedule auto-reconnect with saved reusable credentials
             tokio::time::sleep(Duration::from_secs(3)).await;
             if let Some(saved) = eng_reconnect.load_credentials() {
-                let _ = eng_reconnect.connect_with_credentials(saved).await;
+                eng_reconnect.spawn_connect(saved);
             }
         });
 
@@ -974,7 +982,7 @@ fn now_playing_from_audio_item(item: &AudioItem) -> NowPlayingTrack {
         ),
         UniqueFields::Episode { show_name, .. } => (show_name.clone(), show_name.clone()),
         UniqueFields::Local { artists, album, .. } => (
-            artists.join(", "),
+            artists.clone().unwrap_or_default(),
             album.clone().unwrap_or_default(),
         ),
     };
