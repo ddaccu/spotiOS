@@ -252,6 +252,7 @@ static void process_audio_buffer_list(
     UInt32 frameCount,
     const AudioStreamBasicDescription *asbd,
     bool hasAsbd,
+    uintptr_t stream,
     uint32_t hookCode
 ) {
     if (!ioData || frameCount == 0 || ioData->mNumberBuffers == 0) {
@@ -278,6 +279,7 @@ static void process_audio_buffer_list(
                     (float *)ioData->mBuffers[1].mData,
                     frameCount,
                     sr,
+                    stream,
                     hookCode
                 );
                 return;
@@ -290,6 +292,7 @@ static void process_audio_buffer_list(
                     (float *)ioData->mBuffers[0].mData,
                     frameCount,
                     sr,
+                    stream,
                     hookCode
                 );
                 return;
@@ -307,6 +310,7 @@ static void process_audio_buffer_list(
                     (int16_t *)ioData->mBuffers[1].mData,
                     frameCount,
                     sr,
+                    stream,
                     hookCode
                 );
                 return;
@@ -319,6 +323,7 @@ static void process_audio_buffer_list(
                     (int16_t *)ioData->mBuffers[0].mData,
                     frameCount,
                     sr,
+                    stream,
                     hookCode
                 );
                 return;
@@ -339,6 +344,7 @@ static void process_audio_buffer_list(
                     frameCount,
                     sr,
                     fracBits,
+                    stream,
                     hookCode
                 );
                 return;
@@ -352,6 +358,7 @@ static void process_audio_buffer_list(
                     frameCount,
                     sr,
                     fracBits,
+                    stream,
                     hookCode
                 );
                 return;
@@ -385,6 +392,7 @@ static void process_audio_buffer_list(
                     container == 4 && !alignedHigh,
                     frameCount,
                     sr,
+                    stream,
                     hookCode
                 );
             }
@@ -407,6 +415,7 @@ static void process_audio_buffer_list(
                 (float *)ioData->mBuffers[1].mData,
                 frameCount,
                 sr,
+                stream,
                 hookCode
             );
         } else if (bpf == sizeof(int16_t)) {
@@ -415,6 +424,7 @@ static void process_audio_buffer_list(
                 (int16_t *)ioData->mBuffers[1].mData,
                 frameCount,
                 sr,
+                stream,
                 hookCode
             );
         }
@@ -427,6 +437,7 @@ static void process_audio_buffer_list(
                 (float *)ioData->mBuffers[0].mData,
                 frameCount,
                 sr,
+                stream,
                 hookCode
             );
         } else if (bpf == 2 * sizeof(int16_t)) {
@@ -434,6 +445,7 @@ static void process_audio_buffer_list(
                 (int16_t *)ioData->mBuffers[0].mData,
                 frameCount,
                 sr,
+                stream,
                 hookCode
             );
         }
@@ -474,7 +486,7 @@ static OSStatus spotieq_wrapped_render_callback(
     OSStatus status = origProc(origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
     if (status == noErr && ioData != NULL) {
         if (ioActionFlags == NULL || (*ioActionFlags & kAudioUnitRenderAction_OutputIsSilence) == 0) {
-            process_audio_buffer_list(ioData, inNumberFrames, &asbd, hasFormat, SPOTIEQ_HOOK_REMOTEIO_CALLBACK);
+            process_audio_buffer_list(ioData, inNumberFrames, &asbd, hasFormat, (uintptr_t)unit, SPOTIEQ_HOOK_REMOTEIO_CALLBACK);
         }
     }
     return status;
@@ -511,7 +523,7 @@ static OSStatus spotieq_post_render_notify(
     os_unfair_lock_unlock(&g_registryLock);
     if (!active) return noErr;
 
-    process_audio_buffer_list(ioData, inNumberFrames, &asbd, hasFormat, hookCode);
+    process_audio_buffer_list(ioData, inNumberFrames, &asbd, hasFormat, (uintptr_t)unit, hookCode);
     return noErr;
 }
 
@@ -768,7 +780,7 @@ static void process_audio_queue_buffer(AudioQueueRef inAQ, AudioQueueBufferRef i
     abl.mBuffers[0].mDataByteSize = inBuffer->mAudioDataByteSize;
     abl.mBuffers[0].mData = inBuffer->mAudioData;
 
-    process_audio_buffer_list(&abl, frames, &asbd, true, SPOTIEQ_HOOK_AUDIOQUEUE);
+    process_audio_buffer_list(&abl, frames, &asbd, true, (uintptr_t)inAQ, SPOTIEQ_HOOK_AUDIOQUEUE);
 }
 
 static OSStatus hook_AudioQueueNewOutput(

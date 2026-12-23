@@ -21,11 +21,13 @@ void spotieq_eval_curve(const double *freqs_hz, double *out_db, size_t count);
 void spotieq_free_string(char *ptr);
 
 // Real-time audio buffer entry points
+// stream_id names the audio unit or queue: every stream keeps its own filter state.
 void spotieq_process_f32_planar(
     float *left_ptr,
     float *right_ptr,
     size_t frame_count,
     double sample_rate,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 
@@ -33,6 +35,7 @@ void spotieq_process_f32_interleaved(
     float *ptr,
     size_t frame_count,
     double sample_rate,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 
@@ -40,6 +43,7 @@ void spotieq_process_i16_interleaved(
     int16_t *ptr,
     size_t frame_count,
     double sample_rate,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 
@@ -48,6 +52,7 @@ void spotieq_process_i16_planar(
     int16_t *right_ptr,
     size_t frame_count,
     double sample_rate,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 
@@ -57,6 +62,7 @@ void spotieq_process_i32_planar(
     size_t frame_count,
     double sample_rate,
     uint32_t frac_bits,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 
@@ -65,6 +71,7 @@ void spotieq_process_i32_interleaved(
     size_t frame_count,
     double sample_rate,
     uint32_t frac_bits,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 
@@ -77,6 +84,7 @@ void spotieq_process_i24(
     bool sign_extend,
     size_t frame_count,
     double sample_rate,
+    uintptr_t stream_id,
     uint32_t hook_code
 );
 

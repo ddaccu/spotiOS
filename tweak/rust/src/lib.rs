@@ -13,8 +13,8 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_float};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -864,6 +864,16 @@ impl Chain {
         }
     }
 
+    fn clear_state(&mut self) {
+        for f in self.filters_l.iter_mut().chain(&mut self.filters_r) {
+            f.z1 = 0.0;
+            f.z2 = 0.0;
+        }
+        if let Some(limiter) = &mut self.limiter {
+            limiter.configure(self.sample_rate);
+        }
+    }
+
     fn latency(&self) -> usize {
         self.limiter.as_ref().map_or(0, Limiter::latency)
     }
@@ -1037,6 +1047,20 @@ impl LiveDsp {
         }
     }
 
+    /// Forgets the previous stream, so that a new one starts clean and with the newest settings.
+    fn restart(&mut self, mailbox: &Mailbox) {
+        if let Some(fade) = self.fade.take() {
+            mailbox.retire(fade.old);
+        }
+        if let Some(next) = mailbox.take() {
+            if let Some(old) = self.current.replace(next) {
+                mailbox.retire(old);
+            }
+        } else if let Some(chain) = &mut self.current {
+            chain.clear_state();
+        }
+    }
+
     /// Picks up new settings and follows the stream's sample rate. Call once per buffer.
     fn begin_block(&mut self, sample_rate: f64, mailbox: &Mailbox) {
         // Settings that arrive during a fade wait for its end; only the newest are kept.
@@ -1098,13 +1122,38 @@ impl LiveDsp {
     }
 }
 
+/// How many audio streams can play at the same time with their own filter state.
+const STREAMS: usize = 4;
+
+/// Filter and limiter state of one audio stream. Streams must never share it: mixing two
+/// signals in the same filters and delay line distorts both.
+struct Stream {
+    /// Audio unit or queue that owns this state; changed only while `dsp` is locked.
+    id: AtomicUsize,
+    last_used: AtomicU64,
+    mailbox: Mailbox,
+    /// Only audio threads lock this.
+    dsp: Mutex<LiveDsp>,
+}
+
+impl Stream {
+    const fn new() -> Self {
+        Self {
+            id: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
+            mailbox: Mailbox::new(),
+            dsp: Mutex::new(LiveDsp::new()),
+        }
+    }
+}
+
 struct GlobalState {
     data_dir: Mutex<Option<PathBuf>>,
     /// The settings as the UI sees them. The audio thread never touches this lock.
     config: Mutex<DspConfig>,
-    mailbox: Mailbox,
-    /// Only audio threads lock this.
-    dsp: Mutex<LiveDsp>,
+    streams: [Stream; STREAMS],
+    /// Counts processed buffers, to find the stream that has been idle the longest.
+    clock: AtomicU64,
     presets: Mutex<Vec<SavedPreset>>,
     frames_processed: AtomicU64,
     sample_rate: AtomicU32,
@@ -1118,8 +1167,8 @@ fn state() -> &'static GlobalState {
     STATE.get_or_init(|| GlobalState {
         data_dir: Mutex::new(None),
         config: Mutex::new(DspConfig::default()),
-        mailbox: Mailbox::new(),
-        dsp: Mutex::new(LiveDsp::new()),
+        streams: [const { Stream::new() }; STREAMS],
+        clock: AtomicU64::new(0),
         presets: Mutex::new(default_presets()),
         frames_processed: AtomicU64::new(0),
         sample_rate: AtomicU32::new(44_100),
@@ -1135,8 +1184,11 @@ fn update_config(change: impl FnOnce(&mut DspConfig)) -> DspConfig {
     change(&mut config);
     let sample_rate = f64::from(st.sample_rate.load(Ordering::Relaxed));
     // Posted under the lock, so the settings arrive in the order they were made.
-    st.mailbox
-        .post(Box::new(Chain::new(config.clone(), sample_rate)));
+    for stream in &st.streams {
+        stream
+            .mailbox
+            .post(Box::new(Chain::new(config.clone(), sample_rate)));
+    }
     config.clone()
 }
 
@@ -1198,28 +1250,47 @@ fn record_stats(frames: usize, sample_rate: f64, format_code: u32, hook_code: u3
     st.hook_code.store(hook_code, Ordering::Relaxed);
 }
 
+/// Locks the state that belongs to `id`; a new stream takes over the one idle the longest.
+fn lock_stream(id: usize) -> Option<(MutexGuard<'static, LiveDsp>, &'static Mailbox)> {
+    let st = state();
+    let known = st.streams.iter().find(|s| s.id.load(Ordering::Acquire) == id);
+    let stream = known.or_else(|| {
+        st.streams
+            .iter()
+            .min_by_key(|s| s.last_used.load(Ordering::Relaxed))
+    })?;
+    // Fails only if another audio thread is taking over the same state right now.
+    let mut dsp = stream.dsp.try_lock().ok()?;
+    if stream.id.load(Ordering::Relaxed) != id {
+        dsp.restart(&stream.mailbox);
+        stream.id.store(id, Ordering::Release);
+    }
+    let now = st.clock.fetch_add(1, Ordering::Relaxed) + 1;
+    stream.last_used.store(now, Ordering::Relaxed);
+    Some((dsp, &stream.mailbox))
+}
+
 /// Runs the engine over one buffer. `load` reads frame `i` as full-scale ±1.0, `store` writes it back.
 fn process_frames(
     frames: usize,
     sample_rate: f64,
     format_code: u32,
+    stream_id: usize,
     hook_code: u32,
     load: impl Fn(usize) -> (f64, f64),
     store: impl Fn(usize, f64, f64),
 ) {
     record_stats(frames, sample_rate, format_code, hook_code);
-    let st = state();
-    // Taken only if two audio streams render at the same moment; the UI never holds it.
-    let Ok(mut dsp) = st.dsp.try_lock() else {
+    let Some((mut dsp, mailbox)) = lock_stream(stream_id) else {
         return;
     };
-    dsp.begin_block(sample_rate, &st.mailbox);
+    dsp.begin_block(sample_rate, mailbox);
     if dsp.is_transparent() {
         return;
     }
     for i in 0..frames {
         let (l, r) = load(i);
-        let (l, r) = dsp.process_frame(l, r, &st.mailbox);
+        let (l, r) = dsp.process_frame(l, r, mailbox);
         store(i, l, r);
     }
 }
@@ -1231,6 +1302,7 @@ pub unsafe extern "C" fn spotieq_process_f32_planar(
     right_ptr: *mut c_float,
     frame_count: usize,
     sample_rate: f64,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
@@ -1240,6 +1312,7 @@ pub unsafe extern "C" fn spotieq_process_f32_planar(
         frame_count,
         sample_rate,
         1,
+        stream_id,
         hook_code,
         |i| unsafe { (f64::from(*left_ptr.add(i)), f64::from(*right_ptr.add(i))) },
         |i, l, r| unsafe {
@@ -1255,6 +1328,7 @@ pub unsafe extern "C" fn spotieq_process_f32_interleaved(
     ptr: *mut c_float,
     frame_count: usize,
     sample_rate: f64,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if ptr.is_null() || frame_count == 0 {
@@ -1264,6 +1338,7 @@ pub unsafe extern "C" fn spotieq_process_f32_interleaved(
         frame_count,
         sample_rate,
         2,
+        stream_id,
         hook_code,
         |i| unsafe { (f64::from(*ptr.add(2 * i)), f64::from(*ptr.add(2 * i + 1))) },
         |i, l, r| unsafe {
@@ -1287,6 +1362,7 @@ pub unsafe extern "C" fn spotieq_process_i16_interleaved(
     ptr: *mut i16,
     frame_count: usize,
     sample_rate: f64,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if ptr.is_null() || frame_count == 0 {
@@ -1296,6 +1372,7 @@ pub unsafe extern "C" fn spotieq_process_i16_interleaved(
         frame_count,
         sample_rate,
         3,
+        stream_id,
         hook_code,
         |i| unsafe {
             (
@@ -1317,6 +1394,7 @@ pub unsafe extern "C" fn spotieq_process_i16_planar(
     right_ptr: *mut i16,
     frame_count: usize,
     sample_rate: f64,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
@@ -1326,6 +1404,7 @@ pub unsafe extern "C" fn spotieq_process_i16_planar(
         frame_count,
         sample_rate,
         4,
+        stream_id,
         hook_code,
         |i| unsafe {
             (
@@ -1358,6 +1437,7 @@ pub unsafe extern "C" fn spotieq_process_i32_planar(
     frame_count: usize,
     sample_rate: f64,
     frac_bits: u32,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
@@ -1368,6 +1448,7 @@ pub unsafe extern "C" fn spotieq_process_i32_planar(
         frame_count,
         sample_rate,
         5,
+        stream_id,
         hook_code,
         |i| unsafe {
             (
@@ -1389,6 +1470,7 @@ pub unsafe extern "C" fn spotieq_process_i32_interleaved(
     frame_count: usize,
     sample_rate: f64,
     frac_bits: u32,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if ptr.is_null() || frame_count == 0 {
@@ -1399,6 +1481,7 @@ pub unsafe extern "C" fn spotieq_process_i32_interleaved(
         frame_count,
         sample_rate,
         6,
+        stream_id,
         hook_code,
         |i| unsafe {
             (
@@ -1439,6 +1522,7 @@ pub unsafe extern "C" fn spotieq_process_i24(
     sign_extend: bool,
     frame_count: usize,
     sample_rate: f64,
+    stream_id: usize,
     hook_code: u32,
 ) {
     if left_ptr.is_null() || right_ptr.is_null() || frame_count == 0 {
@@ -1449,6 +1533,7 @@ pub unsafe extern "C" fn spotieq_process_i24(
         frame_count,
         sample_rate,
         if interleaved { 6 } else { 5 },
+        stream_id,
         hook_code,
         |i| unsafe { (load_i24(left_ptr.add(i * stride)), load_i24(right_ptr.add(i * stride))) },
         |i, l, r| unsafe {
@@ -1491,7 +1576,9 @@ pub unsafe extern "C" fn spotieq_init(data_dir_cstr: *const c_char) {
 #[no_mangle]
 pub unsafe extern "C" fn spotieq_get_snapshot() -> *mut c_char {
     let st = state();
-    st.mailbox.free_retired();
+    for stream in &st.streams {
+        stream.mailbox.free_retired();
+    }
     let cfg = st.config.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let presets = st.presets.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let snap = TweakSnapshot {
@@ -1730,7 +1817,8 @@ mod tests {
             .fold(0.0, f64::max)
     }
 
-    /// The only test that uses the global state: the exported functions, format by format.
+    /// The only test that uses the global state: the exported functions, format by format,
+    /// and then several streams at once.
     #[test]
     fn exported_functions_bypass_exactly_and_swap_every_format() {
         let i16_all: Vec<i16> = (i16::MIN..=i16::MAX).collect();
@@ -1764,40 +1852,72 @@ mod tests {
             // Play out the crossfade from the previous settings.
             let mut warm_up = vec![0.0f32; 2 * 4096];
             unsafe {
-                spotieq_process_f32_interleaved(warm_up.as_mut_ptr(), 4096, SR, 1);
-                spotieq_process_f32_interleaved(warm_up.as_mut_ptr(), 4096, SR, 1);
+                spotieq_process_f32_interleaved(warm_up.as_mut_ptr(), 4096, SR, 7, 1);
+                spotieq_process_f32_interleaved(warm_up.as_mut_ptr(), 4096, SR, 7, 1);
             }
             let pick = |i: usize| if swapped { i ^ 1 } else { i };
 
             let mut a = i16_all.clone();
-            unsafe { spotieq_process_i16_interleaved(a.as_mut_ptr(), a.len() / 2, SR, 1) };
+            unsafe { spotieq_process_i16_interleaved(a.as_mut_ptr(), a.len() / 2, SR, 7, 1) };
             assert!((0..a.len()).all(|i| a[i] == i16_all[pick(i)]));
 
             let mut b = packed24(false);
             let p = b.as_mut_ptr();
-            unsafe { spotieq_process_i24(p, p.add(3), 6, false, frames24, SR, 1) };
+            unsafe { spotieq_process_i24(p, p.add(3), 6, false, frames24, SR, 7, 1) };
             assert_eq!(b, packed24(swapped));
 
             let mut c = wide24(false);
             let p = c.as_mut_ptr();
-            unsafe { spotieq_process_i24(p, p.add(4), 8, true, frames24, SR, 1) };
+            unsafe { spotieq_process_i24(p, p.add(4), 8, true, frames24, SR, 7, 1) };
             assert_eq!(c, wide24(swapped));
 
             let mut d = i32_in;
-            unsafe { spotieq_process_i32_interleaved(d.as_mut_ptr(), 2, SR, 0, 1) };
+            unsafe { spotieq_process_i32_interleaved(d.as_mut_ptr(), 2, SR, 0, 7, 1) };
             assert!((0..4).all(|i| d[i] == i32_in[pick(i)]));
 
             let mut e = f32_in;
-            unsafe { spotieq_process_f32_interleaved(e.as_mut_ptr(), 2, SR, 1) };
+            unsafe { spotieq_process_f32_interleaved(e.as_mut_ptr(), 2, SR, 7, 1) };
             assert!((0..4).all(|i| e[i] == f32_in[pick(i)]));
 
             // The UI holding its lock must not make the audio thread skip a buffer.
             let guard = state().config.lock().unwrap();
             let (mut l, mut r) = ([0.5f32], [-0.25f32]);
-            unsafe { spotieq_process_f32_planar(l.as_mut_ptr(), r.as_mut_ptr(), 1, SR, 1) };
+            unsafe { spotieq_process_f32_planar(l.as_mut_ptr(), r.as_mut_ptr(), 1, SR, 7, 1) };
             drop(guard);
             assert_eq!((l[0], r[0]), if swapped { (-0.25, 0.5) } else { (0.5, -0.25) });
         }
+
+        // A second stream, even a silent one, must not leak into the first.
+        update_config(|c| {
+            *c = DspConfig {
+                preamp_db: -6.0,
+                bands: vec![band(FilterKind::Peaking, 1_000.0, 6.0, 1.0)],
+                ..DspConfig::default()
+            }
+        });
+        let play = |id: usize, others: &[usize]| -> Vec<f32> {
+            let mut out = Vec::new();
+            for start in (0..20_480).step_by(512) {
+                let mut block: Vec<f32> = sine(440.0, 0.4, start, 512)
+                    .iter()
+                    .flat_map(|s| [s.0 as f32, s.1 as f32])
+                    .collect();
+                unsafe { spotieq_process_f32_interleaved(block.as_mut_ptr(), 512, SR, id, 1) };
+                out.extend(block);
+                for &other in others {
+                    let mut silence = vec![0.0f32; 1024];
+                    unsafe {
+                        spotieq_process_f32_interleaved(silence.as_mut_ptr(), 512, SR, other, 1)
+                    };
+                    assert!(silence.iter().all(|&x| x == 0.0));
+                }
+            }
+            out
+        };
+        // Ids 101 to 104 are new, so the stream from above is pushed out and nothing fades.
+        let alone = play(101, &[]);
+        let together = play(102, &[103, 104]);
+        assert!(alone == together);
     }
 
     #[test]
