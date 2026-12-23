@@ -1,0 +1,128 @@
+name: Build SpotiOS (.ipa)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run Rust unit tests (DSP / Equalizer APO)
+        working-directory: rust
+        run: cargo test --lib
+
+      - name: Build libspotios_core.a for iOS (arm64)
+        working-directory: rust
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        run: |
+          cargo build --release --target aarch64-apple-ios
+          mkdir -p ../ios/Libs
+          cp target/aarch64-apple-ios/release/libspotios_core.a ../ios/Libs/libspotios_core.a
+          ls -lh ../ios/Libs/libspotios_core.a
+
+      - name: Generate AppIcon (1024x1024)
+        run: |
+          swift - << 'EOF'
+          import AppKit
+          import CoreGraphics
+
+          let size = CGSize(width: 1024, height: 1024)
+          let rep = NSBitmapImageRep(
+              bitmapDataPlanes: nil,
+              pixelsWide: Int(size.width),
+              pixelsHigh: Int(size.height),
+              bitsPerSample: 8,
+              samplesPerPixel: 4,
+              hasAlpha: true,
+              isPlanar: false,
+              colorSpaceName: .deviceRGB,
+              bytesPerRow: 0,
+              bitsPerPixel: 0
+          )!
+          NSGraphicsContext.saveGraphicsState()
+          let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+          NSGraphicsContext.current = ctx
+          let cg = ctx.cgContext
+
+          // Dark background gradient
+          let colors = [
+              CGColor(red: 0.08, green: 0.14, blue: 0.10, alpha: 1.0),
+              CGColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1.0)
+          ] as CFArray
+          let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0])!
+          cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: 1024), end: CGPoint(x: 1024, y: 0), options: [])
+
+          // Spotify-green circle
+          cg.setFillColor(CGColor(red: 0.114, green: 0.725, blue: 0.329, alpha: 1.0))
+          cg.fillEllipse(in: CGRect(x: 162, y: 162, width: 700, height: 700))
+
+          // Equalizer bars inside
+          cg.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1.0))
+          let bars: [(CGFloat, CGFloat)] = [(300, 220), (410, 380), (520, 460), (630, 310), (740, 190)]
+          for (cx, h) in bars {
+              let rect = CGRect(x: cx - 32, y: 512 - h / 2, width: 64, height: h)
+              let path = CGPath(roundedRect: rect, cornerWidth: 32, cornerHeight: 32, transform: nil)
+              cg.addPath(path)
+              cg.fillPath()
+          }
+
+          NSGraphicsContext.restoreGraphicsState()
+          let png = rep.representation(using: .png, properties: [:])!
+          try! png.write(to: URL(fileURLWithPath: "ios/SpotiOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png"))
+          EOF
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned SpotiOS.app (iphoneos arm64)
+        run: |
+          xcodebuild \
+            -project ios/SpotiOS.xcodeproj \
+            -scheme SpotiOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build/DerivedData \
+            build
+
+      - name: Package SpotiOS.ipa
+        run: |
+          rm -rf build/Payload SpotiOS.ipa
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/SpotiOS.app build/Payload/
+          cd build
+          zip -r -y ../SpotiOS.ipa Payload
+          cd ..
+          ls -lh SpotiOS.ipa
+
+      - name: Upload SpotiOS.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpotiOS-ipa
+          path: SpotiOS.ipa
+          retention-days: 30

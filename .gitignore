@@ -1,0 +1,6 @@
+rust/target/
+ios/Libs/
+ios/SpotiOS.xcodeproj/
+build/
+*.ipa
+.DS_Store
