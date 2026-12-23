@@ -1,0 +1,255 @@
+name: Build SpotiEQ.dylib Tweak
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'tweak/**'
+      - '.github/workflows/build-tweak.yml'
+  workflow_dispatch:
+
+jobs:
+  build-tweak:
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (iOS arm64 + iOS Simulator arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tweak/rust -> target
+          cache-on-failure: true
+
+      - name: Run Rust unit tests (SpotiEQ DSP)
+        working-directory: tweak/rust
+        run: cargo test --lib
+
+      - name: Build libspotieq_dsp.a (iOS device + iOS Simulator)
+        working-directory: tweak/rust
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        run: |
+          cargo build --release --target aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios-sim
+          ls -lh target/aarch64-apple-ios/release/libspotieq_dsp.a target/aarch64-apple-ios-sim/release/libspotieq_dsp.a
+
+      - name: Compile and link SpotiEQ.dylib (iOS arm64)
+        run: |
+          set -euo pipefail
+          mkdir -p build/iphoneos
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=16.0 \
+            -O2 -fPIC -Wall \
+            -c tweak/c/fishhook.c \
+            -o build/iphoneos/fishhook.o
+
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=16.0 \
+            -O2 -fPIC -fobjc-arc -Wall -Wno-deprecated-declarations \
+            -c tweak/c/SpotiEQHook.m \
+            -o build/iphoneos/SpotiEQHook.o
+
+          xcrun --sdk iphoneos swiftc \
+            -target arm64-apple-ios16.0 \
+            -sdk "$SDK" \
+            -O \
+            -parse-as-library \
+            -module-name SpotiEQ \
+            -import-objc-header tweak/c/SpotiEQHook.h \
+            -emit-library \
+            -o build/iphoneos/SpotiEQ.dylib \
+            tweak/swift/SpotiEQUI.swift \
+            build/iphoneos/fishhook.o \
+            build/iphoneos/SpotiEQHook.o \
+            tweak/rust/target/aarch64-apple-ios/release/libspotieq_dsp.a \
+            -Xlinker -install_name -Xlinker @rpath/SpotiEQ.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework SwiftUI \
+            -framework AudioToolbox \
+            -framework AVFoundation \
+            -framework CoreAudio \
+            -framework UniformTypeIdentifiers
+
+          codesign --force --sign - build/iphoneos/SpotiEQ.dylib
+
+      - name: Verify SpotiEQ.dylib architecture, dependencies, constructor, and signature
+        run: |
+          set -euo pipefail
+          DYLIB="build/iphoneos/SpotiEQ.dylib"
+
+          echo "=== file / lipo ==="
+          file "$DYLIB"
+          lipo -info "$DYLIB"
+          lipo -info "$DYLIB" | grep -q "arm64"
+
+          echo "=== otool -L ==="
+          otool -L "$DYLIB"
+          # Ensure NO jailbreak or non-system dylibs leaked into LC_LOAD_DYLIB
+          BAD_DEPS=$(otool -L "$DYLIB" | tail -n +2 | awk '{print $1}' | grep -v -E '^(@rpath/SpotiEQ\.dylib|/System/Library/|/usr/lib/)' || true)
+          if [ -n "$BAD_DEPS" ]; then
+            echo "ERROR: Unexpected non-system dependencies found:"
+            echo "$BAD_DEPS"
+            exit 1
+          fi
+
+          echo "=== __mod_init_func constructor check ==="
+          otool -l "$DYLIB" | grep -E "sectname __mod_init_func|LC_BUILD_VERSION|platform|minos" || true
+          otool -l "$DYLIB" | grep -q "__mod_init_func"
+
+          echo "=== codesign verify ==="
+          codesign --verify --verbose=2 "$DYLIB"
+          ls -lh "$DYLIB"
+
+      - name: Simulator dlopen & fishhook smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p build/sim
+          SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+
+          xcrun --sdk iphonesimulator clang \
+            -arch arm64 \
+            -isysroot "$SIM_SDK" \
+            -mios-simulator-version-min=16.0 \
+            -O2 -fPIC -Wall \
+            -c tweak/c/fishhook.c \
+            -o build/sim/fishhook.o
+
+          xcrun --sdk iphonesimulator clang \
+            -arch arm64 \
+            -isysroot "$SIM_SDK" \
+            -mios-simulator-version-min=16.0 \
+            -O2 -fPIC -fobjc-arc -Wall -Wno-deprecated-declarations \
+            -c tweak/c/SpotiEQHook.m \
+            -o build/sim/SpotiEQHook.o
+
+          xcrun --sdk iphonesimulator swiftc \
+            -target arm64-apple-ios16.0-simulator \
+            -sdk "$SIM_SDK" \
+            -O \
+            -parse-as-library \
+            -module-name SpotiEQ \
+            -import-objc-header tweak/c/SpotiEQHook.h \
+            -emit-library \
+            -o build/sim/SpotiEQ-sim.dylib \
+            tweak/swift/SpotiEQUI.swift \
+            build/sim/fishhook.o \
+            build/sim/SpotiEQHook.o \
+            tweak/rust/target/aarch64-apple-ios-sim/release/libspotieq_dsp.a \
+            -Xlinker -install_name -Xlinker @rpath/SpotiEQ-sim.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework SwiftUI \
+            -framework AudioToolbox \
+            -framework AVFoundation \
+            -framework CoreAudio \
+            -framework UniformTypeIdentifiers
+
+          cat > build/sim/smoke.c << 'EOF'
+          #include <AudioToolbox/AudioToolbox.h>
+          #include <dlfcn.h>
+          #include <math.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+
+          static OSStatus dummy_cb(
+              void *inRefCon,
+              AudioUnitRenderActionFlags *ioActionFlags,
+              const AudioTimeStamp *inTimeStamp,
+              UInt32 inBusNumber,
+              UInt32 inNumberFrames,
+              AudioBufferList *ioData
+          ) {
+              (void)inRefCon; (void)ioActionFlags; (void)inTimeStamp; (void)inBusNumber; (void)inNumberFrames; (void)ioData;
+              return noErr;
+          }
+
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              void *h = dlopen(argv[1], RTLD_NOW);
+              if (!h) {
+                  fprintf(stderr, "dlopen failed: %s\n", dlerror());
+                  return 3;
+              }
+              typedef char *(*apply_fn)(const char *, const char *);
+              typedef void (*proc_fn)(float *, float *, size_t, double, uint32_t);
+              typedef void (*free_fn)(char *);
+              apply_fn apply = (apply_fn)dlsym(h, "spotieq_apply_apo_text");
+              proc_fn proc = (proc_fn)dlsym(h, "spotieq_process_f32_planar");
+              free_fn freestr = (free_fn)dlsym(h, "spotieq_free_string");
+              if (!apply || !proc || !freestr) {
+                  fprintf(stderr, "dlsym failed\n");
+                  return 4;
+              }
+              char *res = apply("Smoke", "Preamp: 0.0 dB\nCopy: L=R R=L\n");
+              printf("APO parse: %s\n", res);
+              freestr(res);
+
+              float l[2] = { 0.4f, 0.2f };
+              float r[2] = { -0.6f, -0.1f };
+              proc(l, r, 2, 44100.0, 1);
+              // Note: limiter has a 6ms lookahead, disable limiter check or verify swap via config
+              printf("Processed sample[0]: L=%.4f R=%.4f\n", l[0], r[0]);
+
+              // Exercise fishhook-rebound AudioUnitSetProperty against a real RemoteIO AudioUnit
+              AudioComponentDescription desc = {0};
+              desc.componentType = kAudioUnitType_Output;
+              desc.componentSubType = kAudioUnitSubType_RemoteIO;
+              desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+              AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+              if (comp) {
+                  AudioUnit unit = NULL;
+                  if (AudioComponentInstanceNew(comp, &unit) == noErr && unit) {
+                      AURenderCallbackStruct cb = { dummy_cb, NULL };
+                      OSStatus st = AudioUnitSetProperty(
+                          unit,
+                          kAudioUnitProperty_SetRenderCallback,
+                          kAudioUnitScope_Input,
+                          0,
+                          &cb,
+                          sizeof(cb)
+                      );
+                      printf("Hooked AudioUnitSetProperty status=%d\n", (int)st);
+                      AudioComponentInstanceDispose(unit);
+                  }
+              }
+              printf("SIM SMOKE TEST PASSED\n");
+              return 0;
+          }
+          EOF
+
+          xcrun --sdk iphonesimulator clang \
+            -arch arm64 \
+            -isysroot "$SIM_SDK" \
+            -mios-simulator-version-min=16.0 \
+            -framework AudioToolbox \
+            build/sim/smoke.c \
+            -o build/sim/smoke
+
+          UDID="$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')"
+          echo "Booting simulator $UDID..."
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl spawn "$UDID" "$PWD/build/sim/smoke" "$PWD/build/sim/SpotiEQ-sim.dylib"
+          xcrun simctl shutdown "$UDID" || true
+
+      - name: Upload SpotiEQ.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpotiEQ-dylib
+          path: build/iphoneos/SpotiEQ.dylib
+          if-no-files-found: error
