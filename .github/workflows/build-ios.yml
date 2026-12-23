@@ -14,10 +14,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (aarch64-apple-ios)
+      - name: Install Rust toolchain (iOS arm64 + iOS Simulator arm64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -29,15 +29,22 @@ jobs:
         working-directory: rust
         run: cargo test --lib
 
-      - name: Build libspotios_core.a for iOS (arm64)
+      - name: Build libspotios_core.a for iOS device (arm64) and iOS Simulator (arm64)
         working-directory: rust
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         run: |
           cargo build --release --target aarch64-apple-ios
-          mkdir -p ../ios/Libs
-          cp target/aarch64-apple-ios/release/libspotios_core.a ../ios/Libs/libspotios_core.a
-          ls -lh ../ios/Libs/libspotios_core.a
+          cargo build --release --target aarch64-apple-ios-sim
+          mkdir -p ../ios/Libs/iphoneos ../ios/Libs/iphonesimulator
+          cp target/aarch64-apple-ios/release/libspotios_core.a ../ios/Libs/iphoneos/libspotios_core.a
+          cp target/aarch64-apple-ios-sim/release/libspotios_core.a ../ios/Libs/iphonesimulator/libspotios_core.a
+          ls -lh ../ios/Libs/iphoneos/libspotios_core.a ../ios/Libs/iphonesimulator/libspotios_core.a
+
+      - name: Validate Info.plist and Entitlements
+        run: |
+          plutil -lint ios/SpotiOS/Info.plist
+          plutil -lint ios/SpotiOS/SpotiOS.entitlements
 
       - name: Generate AppIcon (1024x1024)
         run: |
@@ -63,7 +70,6 @@ jobs:
           NSGraphicsContext.current = ctx
           let cg = ctx.cgContext
 
-          // Dark background gradient
           let colors = [
               CGColor(red: 0.08, green: 0.14, blue: 0.10, alpha: 1.0),
               CGColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1.0)
@@ -71,11 +77,9 @@ jobs:
           let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0])!
           cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: 1024), end: CGPoint(x: 1024, y: 0), options: [])
 
-          // Spotify-green circle
           cg.setFillColor(CGColor(red: 0.114, green: 0.725, blue: 0.329, alpha: 1.0))
           cg.fillEllipse(in: CGRect(x: 162, y: 162, width: 700, height: 700))
 
-          // Equalizer bars inside
           cg.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1.0))
           let bars: [(CGFloat, CGFloat)] = [(300, 220), (410, 380), (520, 460), (630, 310), (740, 190)]
           for (cx, h) in bars {
@@ -97,28 +101,90 @@ jobs:
         working-directory: ios
         run: xcodegen generate
 
-      - name: Build unsigned SpotiOS.app (iphoneos arm64)
+      - name: Build and Smoke-Test Launch in real iOS Simulator
+        run: |
+          xcodebuild \
+            -project ios/SpotiOS.xcodeproj \
+            -scheme SpotiOS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/SimDerived \
+            build
+
+          SIM_UDID=$(xcrun simctl list devices available iPhone --json | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          for runtime, devs in sorted(data.items(), reverse=True):
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      print(d['udid'])
+                      sys.exit(0)
+          sys.exit(1)
+          ")
+          echo "Using Simulator UDID: $SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcrun simctl install "$SIM_UDID" build/SimDerived/Build/Products/Debug-iphonesimulator/SpotiOS.app
+
+          # Launch app and verify it stays alive without crashing
+          OUT=$(xcrun simctl launch "$SIM_UDID" com.spotios.app)
+          echo "Launch output: $OUT"
+          PID=$(echo "$OUT" | awk '{print $2}')
+          sleep 6
+          if ps -p "$PID" > /dev/null 2>&1; then
+            echo "SUCCESS: SpotiOS stayed alive in iOS Simulator (PID $PID)!"
+          else
+            echo "ERROR: SpotiOS crashed after launch (PID $PID exited)!"
+            ls -lt ~/Library/Logs/DiagnosticReports/ | head -n 10 || true
+            CRASH=$(ls -t ~/Library/Logs/DiagnosticReports/SpotiOS* 2>/dev/null | head -n 1 || true)
+            if [ -n "$CRASH" ]; then
+              echo "=== CRASH REPORT: $CRASH ==="
+              head -n 120 "$CRASH"
+            fi
+            exit 1
+          fi
+          xcrun simctl terminate "$SIM_UDID" com.spotios.app || true
+          xcrun simctl shutdown "$SIM_UDID" || true
+
+      - name: Archive Release SpotiOS.app for iPhone (arm64)
         run: |
           xcodebuild \
             -project ios/SpotiOS.xcodeproj \
             -scheme SpotiOS \
             -configuration Release \
             -sdk iphoneos \
-            -arch arm64 \
+            -destination "generic/platform=iOS" \
+            -archivePath build/SpotiOS.xcarchive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            -derivedDataPath build/DerivedData \
-            build
+            archive
 
-      - name: Package SpotiOS.ipa
+      - name: Verify Mach-O, dylibs, plist, and ad-hoc sign for AltStore/Sideloadly
+        run: |
+          APP_PATH="build/SpotiOS.xcarchive/Products/Applications/SpotiOS.app"
+          test -d "$APP_PATH"
+          lipo -info "$APP_PATH/SpotiOS"
+          otool -L "$APP_PATH/SpotiOS"
+          plutil -lint "$APP_PATH/Info.plist"
+          plutil -p "$APP_PATH/Info.plist"
+
+          # Apply clean ad-hoc signature so AltStore/ldid & Sideloadly have a valid LC_CODE_SIGNATURE slot
+          rm -rf "$APP_PATH/_CodeSignature"
+          codesign --force --sign - --entitlements ios/SpotiOS/SpotiOS.entitlements "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+      - name: Package and verify SpotiOS.ipa
         run: |
           rm -rf build/Payload SpotiOS.ipa
           mkdir -p build/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/SpotiOS.app build/Payload/
+          cp -a build/SpotiOS.xcarchive/Products/Applications/SpotiOS.app build/Payload/
           cd build
           zip -r -y ../SpotiOS.ipa Payload
           cd ..
+          unzip -t SpotiOS.ipa
           ls -lh SpotiOS.ipa
 
       - name: Upload SpotiOS.ipa artifact

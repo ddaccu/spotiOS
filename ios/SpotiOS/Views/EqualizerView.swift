@@ -317,7 +317,8 @@ struct EqualizerView: View {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
-                let text = try String(contentsOf: url, encoding: .utf8)
+                let data = try Data(contentsOf: url)
+                let text = decodePresetText(data)
                 let name = url.deletingPathExtension().lastPathComponent
                 Task {
                     _ = await core.applyApoText(name: name, rawText: text)
@@ -329,6 +330,23 @@ struct EqualizerView: View {
         case .failure(let err):
             core.showToast(err.localizedDescription)
         }
+    }
+
+    private func decodePresetText(_ data: Data) -> String {
+        let encodings: [String.Encoding] = [
+            .utf8,
+            .utf16,
+            .utf16LittleEndian,
+            .utf16BigEndian,
+            .windowsCP1251,
+            .isoLatin1,
+        ]
+        for enc in encodings {
+            if let str = String(data: data, encoding: enc) {
+                return str.replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
