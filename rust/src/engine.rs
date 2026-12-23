@@ -499,6 +499,7 @@ impl SpotiCoreEngine {
         .context("failed to open librespot cache")?;
 
         let session_config = SessionConfig {
+            client_id: pairing::PLAYBACK_CLIENT_ID.to_string(),
             device_id: device_id.clone(),
             autoplay: Some(settings.autoplay),
             ..SessionConfig::default()
