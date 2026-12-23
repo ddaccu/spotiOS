@@ -24,6 +24,8 @@ librespot-connect = { version = "0.8", default-features = false }
 librespot-metadata = { version = "0.8", default-features = false }
 librespot-protocol = { version = "0.8", default-features = false }
 protobuf = "3"
+# Ensure librespot's transitive sysinfo compiles cleanly on aarch64-apple-ios (no macOS-only proc_pidinfo)
+sysinfo = { version = "0.36", default-features = false, features = ["apple-app-store"] }
 
 aes = "0.8"
 base64 = "0.22"

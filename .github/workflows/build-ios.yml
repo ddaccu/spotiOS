@@ -23,6 +23,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+          cache-on-failure: true
 
       - name: Run Rust unit tests (DSP / Equalizer APO)
         working-directory: rust
